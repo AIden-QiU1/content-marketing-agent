@@ -11,6 +11,14 @@
 
 约定：**规则改动先落 harness，代码改动落这里**；本仓库不重复抄写账号对照表与硬约束，直接引用 harness。
 
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/asset-library-design.md`](./docs/asset-library-design.md) | 素材库设计与决策依据（6 个关键决策、生产替换点、迭代清单） |
+| [`docs/api-contract.md`](./docs/api-contract.md) | **AI 侧 HTTP 接口契约草案** —— 12/12 联调与 12/9 OpenAPI 冻结的唯一依据；含 6 个端点、字段级 schema、状态机映射、**当前代码缺口** |
+| [`docs/architecture-aliyun.md`](./docs/architecture-aliyun.md) | 阿里云全栈部署体系（七层 + 容量成本 + 演进路线 + 接入层决策 + **隔离边界与沙箱决策**） |
+
 ## 已落地：品牌素材库 MVP（`brandvault/`）
 
 AI 侧的核心问题是**素材库**——功能清单 78 个 FR 里 AI 能力只有 13 项，但价值最高的 FR-005（RAG 品牌向量库）
@@ -41,14 +49,18 @@ python -m brandvault.cli inspect --db vault.db
 重模型（多模态 embedding / 场景检测 / ASR / VLM 打标 / 向量库）全部走适配器协议，
 MVP 提供可运行的降级实现，生产替换点见设计文档第 3 节。
 
-## 当前状态
+## 当前状态与下一步
 
-- 素材库 MVP 已完成并通过测试。
-- **尚未确定** agent 的其余职责与运行形态。待定问题：
-  1. agent 还要做哪几件事？（选题 / 采集 / 改写 / 排期 / 发布 / 数据回收）
-  2. 运行形态：本地脚本、WorkBuddy 技能、还是常驻服务？
-  3. 产出落到哪里：飞书文档 / 多维表格 / 本地文件？
-  4. 是否需要凭据——**凭据一律不进仓库**，见下方约定。
+**已定事实**（不再是待定问题）：
+
+- **服务形态**：AI 侧对外是 **HTTP 服务（FastAPI）**，不是本地脚本、不是 WorkBuddy 技能。核心库 `brandvault/` 保持零第三方依赖，API 层独立包 `brandvault_api/`，**依赖只加在 API 层**。
+- **技术栈**：FastAPI + pydantic v2 + uvicorn；全栈侧后端同为 FastAPI。理由与三条实现纪律见 [`docs/api-contract.md`](./docs/api-contract.md) §1。
+- **周期**：4 周（W1 12/6–12/12 端到端打通 → W4 2027-01-02 生产可用）。
+- **12/12 联调范围**：最小纵向切片「前端上传 → AI 解析入库 → 检索命中带时间坐标」，不做生成/规划/导出/计费/审核/埋点。
+
+**12/6 的第一优先级不是把 CLI 包一层**，而是补齐异步执行能力 —— 当前 `brandvault/` 只有 Python 库 + CLI，**没有 HTTP 服务、没有 `task_id`、没有任务表、`IngestPipeline.run()` 是同步跑完 7 个阶段**。只包 HTTP 会让 `POST /ai/assets/ingest` 变成同步阻塞 30 秒以上的接口，违反「任务不阻塞连接」原则，并在联调当天把 Web 进程拖死。缺口清单与最小可联调路径见 [`docs/api-contract.md`](./docs/api-contract.md) §7。
+
+**仍未确定**：agent 在素材库之外还要做哪几件事（选题 / 采集 / 改写 / 排期 / 发布 / 数据回收），以及产出落点（飞书文档 / 多维表格 / 本地文件）。
 
 ## 硬约束（继承自 harness）
 
