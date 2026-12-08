@@ -40,6 +40,12 @@ _EXT_TYPE = {
 
 
 class Embedder(Protocol):
+    """文本向量化。检索时的查询向量也由它生成，所以摄入与检索必须用同一个实例 / 配置。
+
+    可选能力：实现 ``embed_chunk(text, media_path, kind, start_ts, end_ts)`` 即被视为多模态，
+    embed 阶段会把画面和文本一起交给它；查询仍走 ``embed_text``，两者须在同一向量空间。
+    """
+
     dim: int
     name: str
 
@@ -59,6 +65,11 @@ class SceneDetector(Protocol):
 
 
 class Transcriber(Protocol):
+    """返回 [{"start": 秒, "end": 秒, "text": str}, ...]。
+
+    可选：类属性 ``accepts_url = True`` 时，调用方会额外传 ``url=``（对象存储签发的公网地址）。
+    """
+
     name: str
 
     def transcribe(self, path: str) -> list[dict[str, Any]]: ...

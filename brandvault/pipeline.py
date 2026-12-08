@@ -44,6 +44,8 @@ class PipelineContext:
     transcriber: Transcriber
     tagger: Tagger
     data: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # 对象存储签发的短期公网 URL：只给只收 URL 的云端模型用，不落库、不参与缓存指纹
+    source_url: str | None = None
 
     @property
     def chunks(self) -> list[Chunk]:
@@ -141,7 +143,8 @@ class IngestPipeline:
                 if c.chunk_id in vectors:
                     c.vector = vectors[c.chunk_id]
 
-    def run(self, asset: Asset, brand: BrandProfile | None = None) -> list[StageResult]:
+    def run(self, asset: Asset, brand: BrandProfile | None = None,
+            source_url: str | None = None) -> list[StageResult]:
         """用 build_default_pipeline 注入的适配器运行；未注入时回落到默认降级实现。"""
         from .stages import HashEmbedder
 
@@ -153,6 +156,7 @@ class IngestPipeline:
             scene_detector=getattr(self, "_scene", None) or FixedWindowSceneDetector(),
             transcriber=getattr(self, "_asr", None) or NullTranscriber(),
             tagger=getattr(self, "_tagger", None) or RuleTagger(),
+            source_url=source_url,
         )
 
     def run_with(
@@ -164,6 +168,7 @@ class IngestPipeline:
         scene_detector: SceneDetector,
         transcriber: Transcriber,
         tagger: Tagger,
+        source_url: str | None = None,
     ) -> list[StageResult]:
         ctx = PipelineContext(
             asset=asset,
@@ -174,6 +179,7 @@ class IngestPipeline:
             scene_detector=scene_detector,
             transcriber=transcriber,
             tagger=tagger,
+            source_url=source_url,
         )
         return self._run_ctx(ctx)
 
@@ -233,16 +239,42 @@ def _apply_probe(asset: Asset, info: dict[str, Any]) -> None:
 
 
 def _apply_segments(chunks: list[Chunk], segments: list[dict[str, Any]]) -> None:
-    for c in chunks:
-        if c.start_ts is None or c.end_ts is None:
+    """把转写文本分配到镜头。
+
+    有词级时间戳（"words"）时按每个词的中点落到所在镜头——口播常跨镜头，整句按重叠分配会把
+    同一句话重复塞进相邻镜头，检索时命中错位的画面。没有词级时间戳时，句子只分配给与它重叠
+    ≥0.5 秒或 ≥ 句长一半的镜头，避免擦边重叠造成的串句。
+    """
+    timed = [c for c in chunks if c.start_ts is not None and c.end_ts is not None]
+    if not timed:
+        return
+    pieces: dict[str, list[str]] = {c.chunk_id: [] for c in timed}
+    last = max(timed, key=lambda c: c.end_ts)
+
+    def owner(t: float) -> Chunk | None:
+        for c in timed:
+            if c.start_ts <= t < c.end_ts:
+                return c
+        return last if t >= last.end_ts else None
+
+    for seg in segments:
+        words = seg.get("words") or []
+        if words:
+            for w in words:
+                c = owner((float(w["start"]) + float(w["end"])) / 2.0)
+                if c is not None:
+                    pieces[c.chunk_id].append(str(w.get("text", "")) + str(w.get("punctuation", "") or ""))
             continue
-        texts = [
-            s.get("text", "")
-            for s in segments
-            if s.get("end", 0) > c.start_ts and s.get("start", 0) < c.end_ts
-        ]
-        if texts:
-            c.text = " ".join(t.strip() for t in texts if t.strip())
+        s0, s1 = float(seg.get("start", 0)), float(seg.get("end", 0))
+        dur = max(s1 - s0, 1e-6)
+        for c in timed:
+            ov = min(s1, c.end_ts) - max(s0, c.start_ts)
+            if ov >= 0.5 or ov >= dur / 2:
+                pieces[c.chunk_id].append(" " + seg.get("text", "").strip())
+    for c in timed:
+        text = "".join(pieces[c.chunk_id]).strip()
+        if text:
+            c.text = " ".join(text.split())  # 合并多余空白；中文词之间本来就没有空格
 
 
 def _stage_probe(ctx: PipelineContext) -> dict[str, Any]:
@@ -286,7 +318,11 @@ def _stage_transcribe(ctx: PipelineContext) -> dict[str, Any]:
     a = ctx.asset
     if a.asset_type not in (AssetType.VIDEO, AssetType.AUDIO):
         return {"segments": [], "skipped": True}
-    segments = ctx.transcriber.transcribe(a.path)
+    if getattr(ctx.transcriber, "accepts_url", False):
+        # 云端 ASR（如百炼 Paraformer）只收公网 URL，由对象存储签发后经 ctx.source_url 传入
+        segments = ctx.transcriber.transcribe(a.path, url=ctx.source_url)
+    else:
+        segments = ctx.transcriber.transcribe(a.path)
     return {"segments": segments, "skipped": not segments}  # 由 _hydrate 写回片段文本
 
 
@@ -298,9 +334,16 @@ def _stage_tag(ctx: PipelineContext) -> dict[str, Any]:
 
 def _stage_embed(ctx: PipelineContext) -> dict[str, Any]:
     vectors: dict[str, list[float]] = {}
+    multimodal = hasattr(ctx.embedder, "embed_chunk")
     for c in ctx.chunks:
         text = " ".join(x for x in [c.text, " ".join(c.tags)] if x)
-        vec = ctx.embedder.embed_text(text or ctx.asset.path)
+        if multimodal:
+            # 多模态适配器：文本 + 画面（视频取镜头中间帧，图片用原图）融合成一个向量
+            vec = ctx.embedder.embed_chunk(
+                text=text, media_path=ctx.asset.path, kind=c.kind, start_ts=c.start_ts, end_ts=c.end_ts
+            )
+        else:
+            vec = ctx.embedder.embed_text(text or ctx.asset.path)
         c.vector = vec
         vectors[c.chunk_id] = vec
     return {
@@ -343,7 +386,7 @@ def build_default_stages() -> list[Stage]:
     return [
         Stage("probe", "1", _stage_probe, adapters=("prober",)),
         Stage("chunk", "1", _stage_chunk, adapters=("scene",)),
-        Stage("transcribe", "1", _stage_transcribe, optional=True, adapters=("asr",)),
+        Stage("transcribe", "2", _stage_transcribe, optional=True, adapters=("asr",)),  # v2：词级分配
         Stage("tag", "1", _stage_tag, adapters=("tagger",)),
         Stage("embed", "1", _stage_embed, adapters=("embedder",)),
         Stage("compliance", "1", _stage_compliance, cacheable=False),  # 依赖当天日期与授权

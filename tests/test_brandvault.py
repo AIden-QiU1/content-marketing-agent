@@ -323,3 +323,37 @@ class TestRetrieval(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSegmentAssignment(unittest.TestCase):
+    """转写文本 → 镜头的分配规则（I2）。"""
+
+    def chunks(self):
+        from brandvault.models import Chunk
+
+        return [Chunk(f"c{i}", "a", "b", "shot", start_ts=s, end_ts=e)
+                for i, (s, e) in enumerate([(0.0, 5.0), (5.0, 10.0), (10.0, 12.0)])]
+
+    def test_words_go_to_shot_containing_midpoint(self):
+        from brandvault.pipeline import _apply_segments
+
+        cs = self.chunks()
+        _apply_segments(cs, [{"start": 3.0, "end": 7.0, "text": "这杯 拿铁", "words": [
+            {"start": 3.0, "end": 4.8, "text": "这杯"}, {"start": 4.9, "end": 5.4, "text": "拿铁", "punctuation": "。"}]}])
+        self.assertEqual([c.text for c in cs], ["这杯", "拿铁。", ""])
+
+    def test_sentence_without_words_ignores_grazing_overlap(self):
+        from brandvault.pipeline import _apply_segments
+
+        cs = self.chunks()
+        _apply_segments(cs, [{"start": 0.5, "end": 5.3, "text": "第一句"},   # 只擦到第二个镜头 0.3 秒
+                             {"start": 5.5, "end": 11.5, "text": "第二句"}])  # 跨两个镜头
+        self.assertEqual([c.text for c in cs], ["第一句", "第二句", "第二句"])
+
+    def test_words_after_last_shot_end_go_to_last_shot(self):
+        from brandvault.pipeline import _apply_segments
+
+        cs = self.chunks()
+        _apply_segments(cs, [{"start": 11.8, "end": 12.4, "text": "尾", "words": [
+            {"start": 11.9, "end": 12.3, "text": "尾"}]}])
+        self.assertEqual(cs[-1].text, "尾")

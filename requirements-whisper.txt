@@ -1,0 +1,2 @@
+# 本地 ASR（BRANDVAULT_ASR=faster-whisper）。体积大（CTranslate2 + 首次下载模型），生产默认不装
+faster-whisper>=1.2,<2

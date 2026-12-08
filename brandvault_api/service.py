@@ -166,6 +166,12 @@ class BrandvaultService:
         self.settings = settings
         self.adapters = adapters or Adapters()
         self.fetcher = fetcher or LocalDirFetcher(settings.object_root)
+        self.adapter_summary = {
+            "object_store": getattr(self.fetcher, "name", "?"),
+            "scene": getattr(self.adapters.scene_detector(), "name", "?"),
+            "asr": getattr(self.adapters.transcriber(), "name", "?"),
+            "embedder": getattr(self.adapters.embedder, "name", "?"),
+        }
         db_dir = os.path.dirname(os.path.abspath(settings.db_path))
         os.makedirs(db_dir, exist_ok=True)
         with Store(settings.db_path):  # 建核心库表
@@ -284,6 +290,7 @@ class BrandvaultService:
         stages = t["stages"]
         attempts = int(t.get("attempts") or 0) + 1
         self.tasks.update(task_id, attempts=attempts)
+        path = None
         try:
             try:
                 path = self.fetcher.fetch(req["object_key"])
@@ -317,7 +324,8 @@ class BrandvaultService:
                     tagger=self.adapters.tagger(),
                 )
                 pipe.stages = [self._tracked(task_id, st, stages) for st in pipe.stages]
-                results = pipe.run(asset, brand)
+                url_for = getattr(self.fetcher, "url_for", None)
+                results = pipe.run(asset, brand, source_url=url_for(req["object_key"]) if url_for else None)
 
             by_name = {r.stage: r for r in results}
             for st in stages:
@@ -341,6 +349,10 @@ class BrandvaultService:
         except Exception as exc:  # noqa: BLE001
             log.exception("ingest task %s failed", task_id)
             self._fail(task_id, stages, errors.TASK_PIPELINE_FAILED, f"内部错误（{type(exc).__name__}）", True)
+        finally:
+            release = getattr(self.fetcher, "release", None)
+            if path and release:
+                release(path)  # OSS 模式下删除本地临时副本；重跑时重新拉取
 
     def _tracked(self, task_id: str, stage: Stage, stages: list[dict]) -> Stage:
         """包一层阶段函数：开始时把任务态推进到对应阶段。缓存命中的阶段不会调用 run。"""

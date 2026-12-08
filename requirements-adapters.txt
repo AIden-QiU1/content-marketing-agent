@@ -1,0 +1,4 @@
+# brandvault_adapters/ 的可选依赖：按 BRANDVAULT_* 环境变量启用哪个装哪个
+scenedetect>=0.7,<0.8                    # BRANDVAULT_SCENE=pyscenedetect（硬依赖 opencv-python，镜像需 libgl1）
+alibabacloud-oss-v2>=1.4,<2              # BRANDVAULT_OBJECT_STORE=oss
+# 百炼向量 / Paraformer 只用标准库 HTTP，无额外依赖

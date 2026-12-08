@@ -67,7 +67,7 @@
 - 飞书内容营销账号：`lark-cli --profile content-marketing`，Device Flow 已授权，含 slides 在内 8 个读权限均实测通过（2026-12-05 20:38）。只读，写入要用户明确指令。
 - AI-Router hub：689 个任务、115 条知识（WorkBuddy `AGENTS.md` 里写的还是 11-08 的 57/33，已过时）。hub 已记录「自媒体项目在 Claude Code 中开展」的用户分工。
 - 另有一次自媒体相关调研任务 `creator-feedback-20261124`：交付了小红书图文标题试验的飞书模板，真实实验未启动。
-- GPU：gpu2 8×RTX 5090 已部署 Qwen3-ASR，可作为 ASR 适配器后端（连通性待实测）。
+- GPU：gpu2 8×RTX 5090 跑的是燃言个性化 ASR 生产服务（按账户路由），**不作为本产品的 ASR 后端**；本产品用百炼 Paraformer，量大后自部署 Qwen3-ASR。
 
 ## 3. 2026 年做出我们的特点
 
@@ -98,9 +98,9 @@
 |---|---|---|---|
 | API | FastAPI + pydantic v2 + uvicorn，独立包 `brandvault_api/` | 同 | 已定（契约 §1） |
 | 任务执行 | 进程内线程池 + SQLite 任务表，`Executor` 接口隔离 | **DBOS Transact（Postgres）** 或 Redis Stream + Worker | 接口已定；替换方案待与全栈定（ADR-001） |
-| 多模态向量 | 百炼 `qwen3-vl-embedding`（1024 维） | 5090 自部署 Qwen3-VL-Embedding | 待实测 |
-| 镜头切分 | PySceneDetect `AdaptiveDetector` | TransNetV2 / AutoShot | 待实现 |
-| ASR | gpu2 已部署 Qwen3-ASR + ForcedAligner（词级时间戳） | vLLM 批量 | 待实测连通 |
+| 多模态向量 | 百炼 `qwen3-vl-embedding`（1024 维，文本 + 镜头中间帧融合） | 5090 自部署 Qwen3-VL-Embedding | I2 已实现，待真实 Key 验收 |
+| 镜头切分 | PySceneDetect `AdaptiveDetector` | TransNetV2 / AutoShot | I2 已实现并实测 |
+| ASR | 百炼 Paraformer-v2（句/词级时间戳）；本地开发 faster-whisper | 自部署 Qwen3-ASR + ForcedAligner | I2 已实现；gpu2 属燃言生产 ASR，不混用 |
 | 向量库 | 现有 FlatVectorIndex → RDS PG + pgvector（HNSW，≤2000 维） | 阿里云 Milvus | 待定 |
 | 视频生成 | 百炼万相 wan2.6 主力，Seedance 2.0 精品镜头 | 按镜头路由多模型 | 先在自有素材上比质量再定 |
 | 渲染 | HyperFrames（Apache-2.0，确定性渲染），锁版本 | 同 | 已定 |
@@ -116,7 +116,7 @@
 | 迭代 | 时间 | 交付 | 验收 |
 |---|---|---|---|
 | **I1 服务骨架** | 12/8–12/9 | `brandvault_api/`：6 个端点、SQLite 任务表、线程池执行器、对象存储抽象（本地目录实现）、统一错误码、Bearer token、`openapi.json` 导出；修复 §2.3 两处偏差 | 单测 + API 测试全绿；OpenAPI 与契约端点一一对应；冻结项清单发全栈 |
-| **I2 真实适配器 + 联调** | 12/10–12/12 | PySceneDetect、Qwen3-ASR（HTTP 调 gpu2）、百炼多模态向量三个适配器；OSS 拉取；Dockerfile；联调环境部署 | 12/12「前端上传 → 解析入库 → 检索命中带时间坐标」演示通过 |
+| **I2 真实适配器 + 联调** | 12/8–12/12 | PySceneDetect、Paraformer / faster-whisper、百炼多模态向量三个适配器；OSS 拉取；Dockerfile；联调环境部署 | 12/12「前端上传 → 解析入库 → 检索命中带时间坐标」演示通过 |
 | **I3 规划 Agent** | 12/13–12/19 | 目标 → 内容日历 → 脚本/分镜（结构化输出，品牌库注入）；禁用词 + 极限词拦截；脚本审批卡与修改 diff 存储；Langfuse | 1 个真实品牌产出 4 周日历；金标集回归通过；200 条真实素材解析成功率基线 |
 | **I4 出片** | 12/20–12/26 | 检索镜头 → HyperFrames 模板混剪；缺镜头用万相补；显式片头 + 隐式元数据标识；出片凭证 | 成片可播、音画同步；标识 100%；无授权素材 0 条 |
 | **I5 MVP 上线** | 12/27–1/2 | 四平台发布包导出；CSV/截图回流；阿里云测试环境部署；MVP 验收报告 | §1.1 全部指标有实测值 |
@@ -128,6 +128,7 @@
 |---|---|---|---|
 | 2026-12-08 | I1 | 完成（本地提交，未推送） | `brandvault_api/` 6 端点；修复无授权素材被检索放行；契约增量见 `api-contract.md` §9 |
 | 2026-12-08 | I1 审查 | 独立审查找到 1 阻断 + 7 应修，全部修复 | 55 项测试连跑 3 次全绿；审查复现脚本在新代码上问题消失；uvicorn 冒烟（单进程锁、10ms 返回、镜头按时间排序）通过；详见契约 §9.3 |
+| 2026-12-08 | I2 适配器 | 完成待审查（分支 `claude/i2-adapters`） | 85 项测试；真实 PySceneDetect 切点 ≤2 帧；真实 faster-whisper 口播逐句落到正确镜头、三条检索全中；百炼与 OSS 按文档实现、**未用真实凭据验收**；见 `deploy-i2.md` §4 |
 
 ## 8. 需要用户 / 团队决定的事
 

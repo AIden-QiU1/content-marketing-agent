@@ -120,6 +120,15 @@ class TaskStore:
             ).fetchall()
         return [r["task_id"] for r in rows]
 
+    def ids_for_reprocess(self, pipeline_version: str, asset_uid: str | None = None) -> list[str]:
+        sql = "SELECT task_id FROM tasks WHERE pipeline_version=? AND status IN ('done','failed')"
+        args: list[Any] = [pipeline_version]
+        if asset_uid:
+            sql += " AND asset_uid=?"
+            args.append(asset_uid)
+        with closing(connect(self.db_path)) as c:
+            return [r["task_id"] for r in c.execute(sql + " ORDER BY created_at", args).fetchall()]
+
     def update(self, task_id: str, **fields: Any) -> None:
         if "stages" in fields:
             fields["stages"] = json.dumps(fields["stages"])

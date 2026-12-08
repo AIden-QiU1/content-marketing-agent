@@ -433,6 +433,72 @@ class TestReviewRegressions(ApiTestBase):
         self.assertNotIn("422", spec["paths"]["/ai/search"]["post"]["responses"])
 
 
+class _UrlFetcher:
+    """模拟 OSS：拉到临时副本、能签 URL、任务结束要 release。"""
+
+    name = "fake-oss"
+
+    def __init__(self, root):
+        from brandvault_api.objects import LocalDirFetcher
+
+        self.inner = LocalDirFetcher(root)
+        self.released = []
+
+    def exists(self, key):
+        return self.inner.exists(key)
+
+    def fetch(self, key):
+        import shutil as _sh
+
+        src = self.inner.fetch(key)
+        root, ext = os.path.splitext(src)
+        dst = root + ".tmpcopy" + ext  # 与真实 OssFetcher 一样保留扩展名
+        _sh.copy(src, dst)
+        return dst
+
+    def release(self, path):
+        self.released.append(path)
+        os.unlink(path)
+
+    def url_for(self, key):
+        return f"https://oss.example/{key}?x-oss-signature=SECRET"
+
+
+class _UrlAsr:
+    name = "url-asr"
+    accepts_url = True
+    seen = []
+
+    def transcribe(self, path, url=None):
+        _UrlAsr.seen.append(url)
+        return [{"start": 0.0, "end": 4.0, "text": "门店 拿铁"}]
+
+
+@unittest.skipUnless(HAVE_API, "需要 fastapi")
+class TestCloudAdaptersWiring(ApiTestBase):
+    def make_service(self, **kw):
+        self.fetcher = _UrlFetcher(self.objects)
+        return BrandvaultService(self.settings, adapters=Adapters(prober=FakeProber, transcriber=_UrlAsr),
+                                 fetcher=self.fetcher, executor_factory=InlineExecutor)
+
+    def test_signed_url_reaches_asr_but_is_never_persisted(self):
+        self.make_brand()
+        acc = self.ingest("b1/门店.mp4", b"store-video").json()
+        self.assertEqual(self.get(f"/ai/tasks/{acc['task_id']}").json()["status"], "done")
+        self.assertEqual(_UrlAsr.seen[-1], "https://oss.example/b1/门店.mp4?x-oss-signature=SECRET")
+        self.assertEqual(len(self.fetcher.released), 1, "临时副本必须删除")
+        with open(self.settings.db_path, "rb") as fh:
+            self.assertNotIn(b"x-oss-signature", fh.read(), "签名 URL 不能落库")
+        hits = self.post("/ai/search", {"query": "拿铁", "brand_id": "b1"}).json()["hits"]
+        self.assertTrue(hits and hits[0]["start_ts"] == 0.0)
+        self.assertIn("拿铁", hits[0]["text"])
+
+    def test_healthz_reports_adapters_without_secrets(self):
+        h = self.client.get("/healthz").json()
+        self.assertEqual(h["adapters"]["object_store"], "fake-oss")
+        self.assertEqual(h["adapters"]["asr"], "url-asr")
+
+
 @unittest.skipUnless(HAVE_API, "需要 fastapi")
 class TestStartupGuards(unittest.TestCase):
     def test_missing_token_refuses_to_start(self):

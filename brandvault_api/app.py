@@ -48,7 +48,11 @@ def create_app(service: BrandvaultService | None = None, settings: Settings | No
         if "svc" not in holder:  # 生产路径：自己建服务时加单进程锁
             lock = ProcessLock(settings.db_path)
             lock.acquire()
-            holder["svc"] = BrandvaultService(settings)
+            from .config import build_from_env
+
+            adapters, fetcher, _summary = build_from_env(settings.object_root)
+            holder["svc"] = BrandvaultService(settings, adapters=adapters, fetcher=fetcher)
+            log.info("adapters: %s", holder["svc"].adapter_summary)
         try:
             yield
         finally:
@@ -99,7 +103,7 @@ def create_app(service: BrandvaultService | None = None, settings: Settings | No
 
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> dict:
-        return {"ok": True, "version": __version__}
+        return {"ok": True, "version": __version__, "adapters": svc().adapter_summary}
 
     @app.post("/ai/brands", response_model=schemas.BrandProfile, dependencies=deps, responses=_ERR,
               summary="创建 / 更新品牌档案（同 brand_id 幂等更新）")

@@ -1,0 +1,8 @@
+.git
+var/
+tests/
+docs/
+**/__pycache__
+*.db
+*.lock
+.env*
