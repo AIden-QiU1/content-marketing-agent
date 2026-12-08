@@ -86,9 +86,10 @@ class ParaformerTranscriber:
         params: dict[str, Any] = {"channel_id": [0]}
         if self.model == "paraformer-v2":
             params["language_hints"] = self.language_hints  # 文档：该参数仅适用于 paraformer-v2
+        # 提交不是幂等的：网络错误后重试可能重复建任务、重复计费，所以只试一次，失败交给任务级重试
         sub = self._http("POST", f"{self.base_url}/services/audio/asr/transcription",
                          {"model": self.model, "input": {"file_urls": [url]}, "parameters": params},
-                         headers=self._headers(async_=True))
+                         headers=self._headers(async_=True), max_attempts=1)
         task_id = (sub.get("output") or {}).get("task_id")
         if not task_id:
             raise RemoteError(200, "NoTaskId", str(sub)[:200], True)

@@ -79,7 +79,8 @@ class TestSceneDetect(unittest.TestCase):
 
         spans = PySceneDetectDetector(max_shot_sec=2.0).detect(self.video, 9.0)
         self.assertTrue(all(e - s <= 2.0 + 1e-6 for s, e in spans), spans)
-        self.assertEqual(spans[-1][1], spans[-1][1])
+        self.assertGreaterEqual(len(spans), 5)  # 3s、2s、4s 三段按 2 秒细分至少 5 段
+        self.assertAlmostEqual(spans[-1][1], 9.0, delta=0.08)
 
     def test_undecodable_file_falls_back_to_fixed_window(self):
         from brandvault_adapters.scene import PySceneDetectDetector
@@ -110,6 +111,9 @@ class FakeHttp:
         return r
 
 
+V1 = [1.0] + [0.0] * 255
+
+
 def emb_resp(vec, n=1):
     return {"output": {"embeddings": [{"index": i, "embedding": vec, "type": "fusion"} for i in range(n)]}}
 
@@ -125,36 +129,36 @@ class TestDashScopeEmbedder(unittest.TestCase):
             self.frames.append((path, at))
             return b"\xff\xd8jpeg"
 
-        return DashScopeMultimodalEmbedder("sk-test", model=model, dimension=4, http=http, frame_fn=frame_fn), http
+        return DashScopeMultimodalEmbedder("sk-test", model=model, dimension=256, http=http, frame_fn=frame_fn), http
 
     def test_text_query_request_matches_docs(self):
-        e, http = self.make([emb_resp([3.0, 0.0, 4.0, 0.0])])
+        e, http = self.make([emb_resp([3.0, 0.0, 4.0] + [0.0] * 253)])
         vec = e.embed_text("通勤 拿铁")
-        self.assertEqual(vec, [0.6, 0.0, 0.8, 0.0], "必须 L2 归一化")
+        self.assertEqual(vec[:4], [0.6, 0.0, 0.8, 0.0], "必须 L2 归一化")
         c = http.calls[0]
         self.assertTrue(c["url"].endswith("/services/embeddings/multimodal-embedding/multimodal-embedding"))
         self.assertEqual(c["headers"]["Authorization"], "Bearer sk-test")
         self.assertEqual(c["body"], {"model": "qwen3-vl-embedding", "input": {"contents": [{"text": "通勤 拿铁"}]},
-                                     "parameters": {"dimension": 4}})
+                                     "parameters": {"dimension": 256}})
 
     def test_shot_fuses_text_and_mid_frame(self):
-        e, http = self.make([emb_resp([1.0, 0, 0, 0])])
+        e, http = self.make([emb_resp(V1)])
         e.embed_chunk(text="开箱", media_path="/v.mp4", kind="shot", start_ts=2.0, end_ts=6.0)
         self.assertEqual(self.frames, [("/v.mp4", 4.0)], "取镜头中间帧")
         body = http.calls[0]["body"]
-        self.assertEqual(body["parameters"], {"dimension": 4, "enable_fusion": True})
+        self.assertEqual(body["parameters"], {"dimension": 256, "enable_fusion": True})
         self.assertEqual(body["input"]["contents"][0], {"text": "开箱"})
         self.assertTrue(body["input"]["contents"][1]["image"].startswith("data:image/jpeg;base64,"))
 
     def test_non_fusion_model_uses_image_only(self):
-        e, http = self.make([emb_resp([1.0, 0, 0, 0])], model="tongyi-embedding-vision-plus")
+        e, http = self.make([emb_resp(V1)], model="tongyi-embedding-vision-plus")
         e.embed_chunk(text="开箱", media_path="/a.png", kind="image")
         body = http.calls[0]["body"]
         self.assertNotIn("enable_fusion", body["parameters"])
         self.assertEqual(list(body["input"]["contents"][0]), ["image"])
 
     def test_audio_chunk_is_text_only(self):
-        e, http = self.make([emb_resp([1.0, 0, 0, 0])])
+        e, http = self.make([emb_resp(V1)])
         e.embed_chunk(text="口播", media_path="/a.mp3", kind="audio", start_ts=0, end_ts=5)
         self.assertEqual(self.frames, [])
         self.assertEqual(http.calls[0]["body"]["input"]["contents"], [{"text": "口播"}])
@@ -167,9 +171,46 @@ class TestDashScopeEmbedder(unittest.TestCase):
             e.embed_text("x")
         self.assertEqual(cm.exception.code, "DimensionMismatch")
 
+    def test_dimension_whitelist_and_fixed_dim_model(self):
+        from brandvault_adapters.embed import DashScopeMultimodalEmbedder
+
+        with self.assertRaises(ValueError):
+            DashScopeMultimodalEmbedder("sk", model="qwen3-vl-embedding", dimension=1000)
+        with self.assertRaises(ValueError):
+            DashScopeMultimodalEmbedder("sk", model="no-such-model")
+        http = FakeHttp([emb_resp([1.0] + [0.0] * 1023)])
+        e = DashScopeMultimodalEmbedder("sk", model="multimodal-embedding-v1", dimension=256, http=http)
+        e.embed_text("x")
+        self.assertEqual((e.dim, http.calls[0]["body"]["parameters"]), (1024, {}), "v1 不接受 dimension 参数")
+
+    def test_frame_failure_degrades_to_text(self):
+        from brandvault_adapters.embed import DashScopeMultimodalEmbedder
+
+        http = FakeHttp([emb_resp(V1)])
+
+        def broken(path, at):
+            raise RuntimeError("no video stream")
+
+        e = DashScopeMultimodalEmbedder("sk", dimension=256, http=http, frame_fn=broken)
+        e.embed_chunk(text="口播", media_path="/audio-only.mp4", kind="shot", start_ts=0, end_ts=4)
+        self.assertEqual(http.calls[0]["body"]["input"]["contents"], [{"text": "口播"}])
+
+    def test_query_uses_short_timeout_single_attempt(self):
+        e, http = self.make([emb_resp(V1)])
+        calls = []
+        orig = e._http
+
+        def spy(*a, **kw):
+            calls.append(kw)
+            return orig(*a, **kw)
+
+        e._http = spy
+        e.embed_query("拿铁")
+        self.assertEqual((calls[0]["max_attempts"], calls[0]["timeout"]), (1, 8.0))
+
     def test_name_changes_with_model_and_dim(self):
         e, _ = self.make([])
-        self.assertEqual(e.name, "dashscope:qwen3-vl-embedding:4")
+        self.assertEqual(e.name, "dashscope:qwen3-vl-embedding:256")
 
 
 class TestParaformer(unittest.TestCase):
@@ -246,6 +287,62 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+
+class _DashScopeServer(http.server.BaseHTTPRequestHandler):
+    """按官方文档模拟百炼 Paraformer：提交 → 轮询 → 预签名结果文件（GET，带 Content-Type 即 403）。"""
+
+    log = []
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or b"null")
+        _DashScopeServer.log.append(("POST", self.path, dict(self.headers), body))
+        if self.path.endswith("/services/audio/asr/transcription"):
+            return self._send(200, {"output": {"task_status": "PENDING", "task_id": "t1"}})
+        if self.path.endswith("/tasks/t1"):
+            port = self.server.server_port
+            return self._send(200, {"output": {"task_status": "SUCCEEDED", "results": [
+                {"file_url": "u", "subtask_status": "SUCCEEDED",
+                 "transcription_url": f"http://127.0.0.1:{port}/result.json?Expires=1&OSSAccessKeyId=a&Signature=s"}]}})
+        self._send(404, {})
+
+    def do_GET(self):
+        _DashScopeServer.log.append(("GET", self.path, dict(self.headers), None))
+        if self.headers.get("Content-Type"):
+            return self._send(403, {"code": "SignatureDoesNotMatch"})
+        self._send(200, {"transcripts": [{"sentences": [
+            {"begin_time": 0, "end_time": 1500, "text": "拿铁", "words": [
+                {"begin_time": 0, "end_time": 1500, "text": "拿铁", "punctuation": "。"}]}]}]})
+
+
+class TestParaformerOverRealHttp(unittest.TestCase):
+    def test_result_download_sends_no_content_type(self):
+        from brandvault_adapters.asr import ParaformerTranscriber
+
+        _DashScopeServer.log = []
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DashScopeServer)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        t = ParaformerTranscriber("sk-test", base_url=f"http://127.0.0.1:{srv.server_port}/api/v1",
+                                  sleep=lambda s: None)
+        segs = t.transcribe("/x.mp4", url="https://oss/x.mp4")
+        self.assertEqual(segs[0]["text"], "拿铁")
+        get = [e for e in _DashScopeServer.log if e[0] == "GET"][0]
+        self.assertNotIn("Content-Type", get[2])
+        self.assertNotIn("Authorization", get[2], "结果文件是预签名 URL，不能带 API Key")
+        submit = _DashScopeServer.log[0]
+        self.assertEqual(submit[2].get("X-Dashscope-Async") or submit[2].get("X-DashScope-Async"), "enable")
 
 
 class TestHttpClient(unittest.TestCase):
@@ -349,10 +446,40 @@ class TestOssFetcher(unittest.TestCase):
             self.f.fetch("b1/missing.mp4")
         self.assertEqual(cm.exception.error_code, "E5004")
 
-    def test_access_denied_is_not_reported_as_missing(self):
-        with self.assertRaises(Exception) as cm:
+    def test_access_denied_maps_to_e5004_and_network_to_e5006(self):
+        import alibabacloud_oss_v2 as oss
+
+        from brandvault_adapters.oss_store import OssFetcher
+        from brandvault_api.errors import ApiError
+
+        with self.assertRaises(ApiError) as cm:
             self.f.exists("b1/denied.mp4")
-        self.assertNotIsInstance(cm.exception, AssertionError)
+        self.assertEqual((cm.exception.error_code, cm.exception.retryable), ("E5004", False))
+        cfg = oss.config.load_default()
+        cfg.credentials_provider = oss.credentials.StaticCredentialsProvider("ak", "sk")
+        cfg.region, cfg.endpoint, cfg.use_path_style, cfg.retry_max_attempts = (
+            "cn-hangzhou", "http://127.0.0.1:9", True, 2)
+        down = OssFetcher("bv-test", "cn-hangzhou", cache_dir=self.tmp, client=oss.Client(cfg))
+        with self.assertRaises(ApiError) as cm:
+            down.exists("b1/a.mp4")
+        self.assertEqual((cm.exception.error_code, cm.exception.retryable), ("E5006", True))
+
+    def test_internal_endpoint_still_signs_public_url(self):
+        from brandvault_adapters.oss_store import OssFetcher
+
+        f = OssFetcher("bv-test", "cn-hangzhou", endpoint="https://oss-cn-hangzhou-internal.aliyuncs.com",
+                       cache_dir=self.tmp, credentials=("ak", "sk", None))
+        self.assertNotIn("-internal", f.url_for("b1/a.mp4"), "签给百炼的 URL 必须能从公网访问")
+        f2 = OssFetcher("bv-test", "cn-hangzhou", endpoint="https://oss-cn-hangzhou-internal.aliyuncs.com",
+                        public_endpoint="https://cdn-oss.example.com", cache_dir=self.tmp, credentials=("ak", "sk", None))
+        self.assertIn("cdn-oss.example.com", f2.url_for("b1/a.mp4"))
+
+    def test_concurrent_fetches_of_same_key_do_not_collide(self):
+        p1, p2 = self.f.fetch("b1/a.mp4"), self.f.fetch("b1/a.mp4")
+        self.assertNotEqual(p1, p2)
+        self.f.release(p1)
+        self.assertTrue(os.path.exists(p2))
+        self.f.release(p2)
 
     def test_key_validation_and_presign(self):
         from brandvault_api.errors import ApiError

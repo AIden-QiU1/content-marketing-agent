@@ -16,18 +16,25 @@
 
 ```bash
 docker build -t brandvault-ai:i2 .                       # 加 --build-arg WITH_WHISPER=1 才带本地 ASR
-docker run -d --name brandvault-ai -p 8080:8080 -v /data/brandvault:/data \
+docker volume create brandvault-data                     # 用具名卷；若用宿主目录，先 chown -R 10001:10001 该目录
+docker run -d --name brandvault-ai -p 8080:8080 -v brandvault-data:/data \
   -e BRANDVAULT_API_TOKEN=<内部token> \
   -e BRANDVAULT_OBJECT_STORE=oss -e OSS_BUCKET=<桶> -e OSS_REGION=cn-hangzhou \
+  -e OSS_ENDPOINT=https://oss-cn-hangzhou-internal.aliyuncs.com \
+  -e OSS_PUBLIC_ENDPOINT=https://oss-cn-hangzhou.aliyuncs.com \
   -e OSS_ACCESS_KEY_ID=<AK> -e OSS_ACCESS_KEY_SECRET=<SK> \
   -e BRANDVAULT_SCENE=pyscenedetect -e BRANDVAULT_ASR=paraformer -e BRANDVAULT_EMBEDDER=dashscope \
   -e DASHSCOPE_API_KEY=<百炼Key> brandvault-ai:i2
 curl -s localhost:8080/healthz
+docker exec brandvault-ai python -m brandvault_api.admin check --object-key <一个已上传的 key>   # 实测百炼与 OSS
 ```
 
 - 只能一个副本、一个进程（单进程锁）。同一 `/data` 卷起第二个容器会启动失败。
-- ECS 与 OSS 同地域时设 `OSS_ENDPOINT` 为内网 endpoint，省流量费。
-- 换了 `EMBEDDER` 或 `ASR`：停容器 → `docker run --rm ... python -m brandvault_api.admin reprocess --all` → 再启动。
+- ECS 与 OSS 同地域时 `OSS_ENDPOINT` 填内网 endpoint 省流量费，但**必须同时填 `OSS_PUBLIC_ENDPOINT`**：签给百炼的文件 URL 要能从公网访问，否则转写全部失败（只填内网 endpoint 时程序会自动用默认公网域名签名）。
+- 云端转写轮询会占住执行线程（单个最长 15 分钟），默认 `BRANDVAULT_WORKERS=4`；长视频多时调大。
+- 转写等可选阶段失败时任务仍是 `done`，但 `GET /ai/tasks/{id}` 的 `warnings` 和对应阶段的 `error_code` 会写明原因；排查好后**重新提交同一文件**即补做。
+- OSS 凭据目前只支持环境变量里的静态 AK（或静态 STS token，不会自动刷新）；ECS RAM 角色自动轮换是后续项。
+- 换了 `EMBEDDER` 或 `ASR`、或阶段版本升级：停容器 → `docker run --rm -v brandvault-data:/data -e ...（同上） brandvault-ai:i2 python -m brandvault_api.admin reprocess --all` → 再启动。它会先实测向量服务，连续 3 个素材失败即中止。
 
 ## 3. 前端联调顺序（与契约 §2 对应）
 

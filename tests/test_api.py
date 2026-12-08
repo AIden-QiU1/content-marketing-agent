@@ -499,6 +499,117 @@ class TestCloudAdaptersWiring(ApiTestBase):
         self.assertEqual(h["adapters"]["asr"], "url-asr")
 
 
+class _FailingAsr:
+    name = "failing-asr"
+
+    def __init__(self):
+        from brandvault_adapters._http import RemoteError
+
+        self.err = RemoteError(200, "InvalidFile.DownloadFailed", "cannot download", False)
+
+    def transcribe(self, path):
+        if _FailingAsr.fail:
+            raise self.err
+        return [{"start": 0.0, "end": 3.0, "text": "补做的转写"}]
+
+
+class _KeyErrorEmbedder:
+    name = "bad-key"
+    dim = 8
+
+    def embed_text(self, text):
+        from brandvault_adapters._http import RemoteError
+
+        raise RemoteError(401, "InvalidApiKey", "Invalid API-key provided.", False)
+
+
+@unittest.skipUnless(HAVE_API, "需要 fastapi")
+class TestI2ReviewRegressions(ApiTestBase):
+    def setUp(self):
+        super().setUp()
+        self.make_brand()
+
+    def _svc(self, **adapters):
+        self.svc.shutdown()
+        self.svc = BrandvaultService(self.settings, adapters=Adapters(prober=FakeProber, **adapters),
+                                     executor_factory=InlineExecutor)
+        self.client = TestClient(create_app(self.svc))
+
+    def test_optional_stage_failure_is_visible_and_resubmit_fills_it(self):
+        _FailingAsr.fail = True
+        self._svc(transcriber=_FailingAsr)
+        acc = self.ingest("b1/口播.mp4", b"talking-video").json()
+        t = self.get(f"/ai/tasks/{acc['task_id']}").json()
+        self.assertEqual(t["status"], "done")
+        self.assertEqual(t["warnings"], ["transcribe: InvalidFile.DownloadFailed"])
+        tr = [s for s in t["stages"] if s["name"] == "transcribe"][0]
+        self.assertEqual((tr["status"], tr["error_code"]), ("failed", "InvalidFile.DownloadFailed"))
+        _FailingAsr.fail = False
+        again = self.ingest("b1/口播.mp4", b"talking-video").json()
+        self.assertEqual(again["task_id"], acc["task_id"])
+        t = self.get(f"/ai/tasks/{acc['task_id']}").json()
+        self.assertEqual((t["status"], t["warnings"]), ("done", []))
+        hits = self.post("/ai/search", {"query": "补做的转写", "brand_id": "b1"}).json()["hits"]
+        self.assertTrue(hits and "补做的转写" in hits[0]["text"])
+
+    def test_permanent_remote_error_is_not_retryable(self):
+        self._svc(embedder=_KeyErrorEmbedder())
+        acc = self.ingest("b1/k.png", b"key-error").json()
+        t = self.get(f"/ai/tasks/{acc['task_id']}").json()
+        self.assertEqual((t["status"], t["retryable"]), ("failed", False))
+        self.assertIn("InvalidApiKey", t["error_message"])
+
+    def test_search_falls_back_to_bm25_when_query_embedding_fails(self):
+        self.ingest("b1/门店_拿铁.png", b"bm25-only", tags_manual=["拿铁"])
+        self.svc.adapters.embedder = _KeyErrorEmbedder()
+        hits = self.post("/ai/search", {"query": "拿铁", "brand_id": "b1"}).json()["hits"]
+        self.assertTrue(hits)
+        self.assertIsNone(hits[0]["dense_rank"])
+        self.assertEqual(hits[0]["bm25_rank"], 1)
+
+
+@unittest.skipUnless(HAVE_API, "需要 fastapi")
+class TestAdminReprocess(ApiTestBase):
+    def _env(self, **extra):
+        env = {"BRANDVAULT_DB": self.settings.db_path, "BRANDVAULT_OBJECT_ROOT": self.objects}
+        env.update(extra)
+        return env
+
+    def test_preflight_failure_changes_nothing(self):
+        from unittest import mock
+
+        from brandvault_api import admin
+
+        self.make_brand()
+        self.ingest("b1/p.png", b"preflight")
+        self.svc.shutdown()
+        bad = Adapters(embedder=_KeyErrorEmbedder())
+        with mock.patch.dict(os.environ, self._env(), clear=False), \
+                mock.patch.object(admin, "build_from_env", return_value=(bad, None, {})):
+            self.assertEqual(admin.main(["reprocess", "--all"]), 2)
+        self.svc = self.make_service()
+        self.client = TestClient(create_app(self.svc))
+        self.assertTrue(self.post("/ai/search", {"query": "p", "brand_id": "b1"}).json()["hits"],
+                        "预检失败时素材必须仍可检索")
+
+    def test_reprocess_all_reruns_and_keeps_searchable(self):
+        from unittest import mock
+
+        from brandvault_api import admin
+        from brandvault_api.objects import LocalDirFetcher
+
+        self.make_brand()
+        self.ingest("b1/r_拿铁.png", b"reproc", tags_manual=["拿铁"])
+        self.svc.shutdown()
+        good = Adapters(prober=FakeProber)
+        with mock.patch.dict(os.environ, self._env(), clear=False), \
+                mock.patch.object(admin, "build_from_env", return_value=(good, LocalDirFetcher(self.objects), {})):
+            self.assertEqual(admin.main(["reprocess", "--all"]), 0)
+        self.svc = self.make_service()
+        self.client = TestClient(create_app(self.svc))
+        self.assertTrue(self.post("/ai/search", {"query": "拿铁", "brand_id": "b1"}).json()["hits"])
+
+
 @unittest.skipUnless(HAVE_API, "需要 fastapi")
 class TestStartupGuards(unittest.TestCase):
     def test_missing_token_refuses_to_start(self):

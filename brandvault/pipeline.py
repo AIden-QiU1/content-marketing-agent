@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import os
 import time
 from typing import Any, Callable
 
@@ -71,6 +72,9 @@ class StageResult:
     output: dict[str, Any] = dataclasses.field(default_factory=dict)
     error: str = ""
     seconds: float = 0.0
+    # 来自外部服务的错误可声明自己是否可重试 / 错误码（如百炼 InvalidApiKey 不可重试）
+    retryable: bool | None = None
+    error_code: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -201,7 +205,9 @@ class IngestPipeline:
             except Exception as exc:  # noqa: BLE001 - 阶段失败要落状态而不是崩整条管道
                 dt = time.perf_counter() - t0
                 results.append(
-                    StageResult(stage.name, StageStatus.FAILED, False, {}, f"{type(exc).__name__}: {exc}", dt)
+                    StageResult(stage.name, StageStatus.FAILED, False, {}, f"{type(exc).__name__}: {exc}", dt,
+                                retryable=getattr(exc, "retryable", None),
+                                error_code=str(getattr(exc, "code", "") or type(exc).__name__))
                 )
                 if not stage.optional:
                     ctx.asset.status = "failed"
@@ -338,6 +344,9 @@ def _stage_embed(ctx: PipelineContext) -> dict[str, Any]:
     for c in ctx.chunks:
         text = " ".join(x for x in [c.text, " ".join(c.tags)] if x)
         if multimodal:
+            if not text and c.kind in ("audio", "text"):
+                # 没有画面也没有转写时，至少用文件名区分，避免所有空片段得到同一个向量
+                text = os.path.splitext(os.path.basename(ctx.asset.path))[0]
             # 多模态适配器：文本 + 画面（视频取镜头中间帧，图片用原图）融合成一个向量
             vec = ctx.embedder.embed_chunk(
                 text=text, media_path=ctx.asset.path, kind=c.kind, start_ts=c.start_ts, end_ts=c.end_ts

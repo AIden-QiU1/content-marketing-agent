@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 from typing import Any, Callable
 
 from .compliance import check_license
@@ -19,6 +20,7 @@ from .store import FlatVectorIndex, Store, VectorIndex
 from .text import bm25_scores
 
 RRF_K = 60
+log = logging.getLogger("brandvault.retrieval")
 
 
 @dataclasses.dataclass
@@ -131,9 +133,14 @@ class HybridSearch:
         if not allowed:
             return []
 
-        # dense
-        qvec = self.embedder.embed_text(query)
-        dense = self.index.search(qvec, dense_top_k, set(allowed.keys()))
+        # dense：查询向量拿不到（外部向量服务故障）时退化为只用 BM25，检索不能整体失败
+        embed_query = getattr(self.embedder, "embed_query", None) or self.embedder.embed_text
+        try:
+            qvec = embed_query(query)
+        except Exception:  # noqa: BLE001
+            log.warning("query embedding failed, falling back to BM25 only", exc_info=True)
+            qvec = None
+        dense = self.index.search(qvec, dense_top_k, set(allowed.keys())) if qvec else []
         dense_rank = {pid: i + 1 for i, (pid, _) in enumerate(dense)}
 
         # sparse

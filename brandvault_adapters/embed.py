@@ -8,6 +8,7 @@ https://help.aliyun.com/zh/model-studio/multimodal-embedding-api-reference
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
 
@@ -15,6 +16,15 @@ from . import media
 from ._http import RemoteError, request_json
 
 FUSION_MODELS = {"qwen3-vl-embedding"}
+# 官方文档列出的可选维度；None = 不支持 dimension 参数（固定维度）
+DIMENSIONS: dict[str, tuple[int, ...] | None] = {
+    "qwen3-vl-embedding": (2560, 2048, 1536, 1024, 768, 512, 256),
+    "qwen2.5-vl-embedding": (2048, 1024, 768, 512),
+    "tongyi-embedding-vision-plus": (1152, 1024, 512, 256, 128, 64),
+    "tongyi-embedding-vision-flash": (768, 512, 256, 128, 64),
+    "multimodal-embedding-v1": None,
+}
+log = logging.getLogger("brandvault_adapters.embed")
 
 
 class DashScopeMultimodalEmbedder:
@@ -23,19 +33,29 @@ class DashScopeMultimodalEmbedder:
                  http=request_json, frame_fn=media.frame_jpeg) -> None:
         if not api_key:
             raise ValueError("DashScopeMultimodalEmbedder 需要 DASHSCOPE_API_KEY")
+        allowed = DIMENSIONS.get(model, ())
+        if allowed is None:
+            dimension = 1024  # multimodal-embedding-v1 固定 1024 维，不能传 dimension
+        elif allowed and int(dimension) not in allowed:
+            raise ValueError(f"{model} 不支持 {dimension} 维，可选 {allowed}")
+        elif not allowed:
+            raise ValueError(f"未登记的向量模型 {model}，可选 {sorted(DIMENSIONS)}")
+        self._send_dimension = allowed is not None
         self.api_key, self.model, self.dim = api_key, model, int(dimension)
         self.url = base_url.rstrip("/") + "/services/embeddings/multimodal-embedding/multimodal-embedding"
         self.timeout = timeout
         self._http, self._frame = http, frame_fn
         self.name = f"dashscope:{model}:{self.dim}"
 
-    def _call(self, contents: list[dict[str, str]], fusion: bool) -> list[float]:
-        params: dict[str, Any] = {"dimension": self.dim}
+    def _call(self, contents: list[dict[str, str]], fusion: bool, timeout: float | None = None,
+              attempts: int = 3) -> list[float]:
+        params: dict[str, Any] = {"dimension": self.dim} if self._send_dimension else {}
         if fusion:
             params["enable_fusion"] = True
         resp = self._http("POST", self.url, {"model": self.model, "input": {"contents": contents},
                                              "parameters": params},
-                          headers={"Authorization": f"Bearer {self.api_key}"}, timeout=self.timeout)
+                          headers={"Authorization": f"Bearer {self.api_key}"},
+                          timeout=timeout or self.timeout, max_attempts=attempts)
         embs = (resp.get("output") or {}).get("embeddings") or []
         if len(embs) != 1:
             raise RemoteError(200, "UnexpectedEmbeddings", f"期望 1 个向量，实际 {len(embs)} 个", False)
@@ -48,17 +68,25 @@ class DashScopeMultimodalEmbedder:
     def embed_text(self, text: str) -> list[float]:
         return self._call([{"text": text[:4000] or " "}], fusion=False)
 
+    def embed_query(self, text: str) -> list[float]:
+        """检索路径：短超时、不重试；失败由检索层退化为只用 BM25。"""
+        return self._call([{"text": text[:4000] or " "}], fusion=False, timeout=8.0, attempts=1)
+
     def embed_chunk(self, text: str, media_path: str, kind: str,
                     start_ts: float | None = None, end_ts: float | None = None) -> list[float]:
         contents: list[dict[str, str]] = []
         if text:
             contents.append({"text": text[:4000]})
         image = None
-        if kind == "shot":
-            mid = None if start_ts is None or end_ts is None else (start_ts + end_ts) / 2.0
-            image = self._frame(media_path, mid)
-        elif kind == "image":
-            image = self._frame(media_path, None)
+        try:
+            if kind == "shot":
+                mid = None if start_ts is None or end_ts is None else (start_ts + end_ts) / 2.0
+                image = self._frame(media_path, mid)
+            elif kind == "image":
+                image = self._frame(media_path, None)
+        except Exception as exc:  # noqa: BLE001 - 取帧失败（纯音频 mp4、末尾帧）退化为只用文本
+            log.warning("frame extraction failed (%s), text-only embedding", type(exc).__name__)
+            image = None
         if image:
             contents.append({"image": media.data_uri(image)})
         if not contents:

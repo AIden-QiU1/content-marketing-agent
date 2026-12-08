@@ -849,6 +849,18 @@
       },
       "StageInfo": {
         "properties": {
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "I2 新增：该阶段失败时的错误码（如 InvalidFile.DownloadFailed）",
+            "title": "Error Code"
+          },
           "finished_at": {
             "anyOf": [
               {
@@ -958,6 +970,14 @@
           "updated_at": {
             "title": "Updated At",
             "type": "string"
+          },
+          "warnings": {
+            "description": "I2 新增：任务完成但可选阶段失败（如转写），重新提交同一文件会补做",
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
           }
         },
         "required": [

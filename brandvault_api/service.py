@@ -78,7 +78,7 @@ class Settings:
     object_root: str = "var/objects"
     api_token: str | None = None
     auth_disabled: bool = False  # 未配置 token 时必须显式打开，防止联调环境漏配后静默不鉴权
-    workers: int = 2
+    workers: int = 4  # 云端 ASR 轮询会占住线程（最长 15 分钟），太少会让图片入库也排队
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -240,8 +240,11 @@ class BrandvaultService:
             if task["brand_id"] != req.brand_id:
                 # 任务还在排队、素材行尚未写入时，上面的素材归属检查拦不住
                 raise errors.conflict("同一文件已归属其他品牌，当前不支持跨品牌复用同一素材")
-            if task["status"] == "failed":
-                if self.tasks.requeue(task["task_id"], request=req.model_dump(mode="json")):
+            degraded = task["status"] == "done" and any(s.get("status") == "failed" for s in task["stages"])
+            if task["status"] == "failed" or degraded:
+                # 失败，或完成但有可选阶段失败（如转写）：重提交即重跑，阶段缓存保证只补做失败的部分
+                if self.tasks.requeue(task["task_id"], request=req.model_dump(mode="json"),
+                                      from_statuses=(task["status"],)):
                     self._dispatch(task["task_id"])
             elif task["status"] != "done":
                 self._dispatch(task["task_id"])  # 幂等：保证非终态任务一定在执行器里
@@ -274,6 +277,8 @@ class BrandvaultService:
             task_id=t["task_id"], asset_uid=t["asset_uid"], status=t["status"],
             stages=[schemas.StageInfo(**s) for s in t["stages"]],
             error_code=t["error_code"], retryable=t["retryable"], error_message=t["error_message"],
+            warnings=[f"{s['name']}: {s.get('error_code') or 'failed'}" for s in t["stages"]
+                      if s.get("status") == "failed" and t["status"] == "done"],
             created_at=t["created_at"], updated_at=t["updated_at"],
         )
 
@@ -294,8 +299,8 @@ class BrandvaultService:
         try:
             try:
                 path = self.fetcher.fetch(req["object_key"])
-            except errors.ApiError as e:
-                return self._fail(task_id, stages, errors.TASK_OBJECT_MISMATCH, e.message, False)
+            except errors.ApiError as e:  # 不存在 / 无权限（E5004，不可重试）或存储暂不可用（E5006，可重试）
+                return self._fail(task_id, stages, e.error_code, e.message, e.retryable)
             actual = sha256_file(path)
             if actual != req["sha256"]:
                 log.warning("task %s sha256 mismatch: claimed=%s actual=%s", task_id, req["sha256"], actual)
@@ -324,8 +329,7 @@ class BrandvaultService:
                     tagger=self.adapters.tagger(),
                 )
                 pipe.stages = [self._tracked(task_id, st, stages) for st in pipe.stages]
-                url_for = getattr(self.fetcher, "url_for", None)
-                results = pipe.run(asset, brand, source_url=url_for(req["object_key"]) if url_for else None)
+                results = pipe.run(asset, brand, source_url=self._source_url(req["object_key"], pipe))
 
             by_name = {r.stage: r for r in results}
             for st in stages:
@@ -337,13 +341,16 @@ class BrandvaultService:
                     status = "skipped"
                 st["status"] = status
                 st["finished_at"] = st["finished_at"] or now_iso()
-            failed = [r for r in results if r.status.value == "failed"
-                      and not next(x for x in self._stages if x.name == r.stage).optional]
+                if status == "failed":
+                    st["error_code"] = r.error_code or "StageFailed"  # 只给错误码，细节进日志（可能含路径）
+                    log.warning("task %s stage %s failed: %s", task_id, r.stage, r.error)
+            optional = {x.name for x in self._stages if x.optional}
+            failed = [r for r in results if r.status.value == "failed" and r.stage not in optional]
             if failed:
-                log.warning("task %s stage %s failed: %s", task_id, failed[0].stage, failed[0].error)
-                kind = failed[0].error.split(":", 1)[0]  # 只对外给异常类型，细节进日志（可能含服务器路径）
+                f0 = failed[0]
+                retryable = True if f0.retryable is None else bool(f0.retryable)
                 return self._fail(task_id, stages, errors.TASK_PIPELINE_FAILED,
-                                  f"阶段 {failed[0].stage} 失败（{kind}）", True)
+                                  f"阶段 {f0.stage} 失败（{f0.error_code or 'StageFailed'}）", retryable)
             self.tasks.update(task_id, status="done", stages=stages)
             self._index.bump()
         except Exception as exc:  # noqa: BLE001
@@ -353,6 +360,17 @@ class BrandvaultService:
             release = getattr(self.fetcher, "release", None)
             if path and release:
                 release(path)  # OSS 模式下删除本地临时副本；重跑时重新拉取
+
+    def _source_url(self, object_key: str, pipe) -> str | None:
+        """只在 ASR 需要公网 URL 时签发；签发失败不拖垮整个任务（ASR 是可选阶段，会记失败）。"""
+        url_for = getattr(self.fetcher, "url_for", None)
+        if not url_for or not getattr(pipe._asr, "accepts_url", False):  # noqa: SLF001
+            return None
+        try:
+            return url_for(object_key)
+        except Exception:  # noqa: BLE001
+            log.warning("presign failed for task object", exc_info=True)
+            return None
 
     def _tracked(self, task_id: str, stage: Stage, stages: list[dict]) -> Stage:
         """包一层阶段函数：开始时把任务态推进到对应阶段。缓存命中的阶段不会调用 run。"""

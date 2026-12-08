@@ -127,6 +127,7 @@ class StageInfo(BaseModel):
     status: StageStatus
     started_at: Optional[str] = None
     finished_at: Optional[str] = None
+    error_code: Optional[str] = Field(None, description="I2 新增：该阶段失败时的错误码（如 InvalidFile.DownloadFailed）")
 
 
 class TaskOut(BaseModel):
@@ -137,6 +138,8 @@ class TaskOut(BaseModel):
     error_code: Optional[str] = None
     retryable: Optional[bool] = None
     error_message: Optional[str] = Field(None, description="I1 新增：失败原因，便于排查")
+    warnings: list[str] = Field(default_factory=list,
+                                description="I2 新增：任务完成但可选阶段失败（如转写），重新提交同一文件会补做")
     created_at: str
     updated_at: str
 

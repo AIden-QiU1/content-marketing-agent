@@ -29,7 +29,8 @@ def request_json(
     sleep=time.sleep,
 ) -> dict[str, Any]:
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-    hdrs = {"Content-Type": "application/json", **(headers or {})}
+    # 无请求体时不带 Content-Type：OSS V1 预签名 URL 的签名串包含 Content-Type，多带一个会 403
+    hdrs = {**({"Content-Type": "application/json"} if data is not None else {}), **(headers or {})}
     last: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)

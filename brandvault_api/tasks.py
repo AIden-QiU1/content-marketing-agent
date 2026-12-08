@@ -120,9 +120,11 @@ class TaskStore:
             ).fetchall()
         return [r["task_id"] for r in rows]
 
-    def ids_for_reprocess(self, pipeline_version: str, asset_uid: str | None = None) -> list[str]:
-        sql = "SELECT task_id FROM tasks WHERE pipeline_version=? AND status IN ('done','failed')"
-        args: list[Any] = [pipeline_version]
+    def latest_per_asset(self, asset_uid: str | None = None) -> list[str]:
+        """每个素材最近的一个终态任务（不限 pipeline_version：阶段升级后旧版本任务也要能重跑）。"""
+        sql = ("SELECT task_id FROM tasks t WHERE status IN ('done','failed') AND created_at = "
+               "(SELECT MAX(created_at) FROM tasks u WHERE u.asset_uid = t.asset_uid)")
+        args: list[Any] = []
         if asset_uid:
             sql += " AND asset_uid=?"
             args.append(asset_uid)
@@ -141,7 +143,7 @@ class TaskStore:
             c.commit()
 
     def requeue(self, task_id: str, request: dict | None = None,
-                from_statuses: tuple[str, ...] = ("failed",)) -> bool:
+                from_statuses: tuple[str, ...] = ("failed",), pipeline_version: str | None = None) -> bool:
         """条件重置为 queued。只有当前状态在 from_statuses 里才生效，返回是否生效。
 
         条件更新防止两个并发重试各自重置一次、或把正在运行的任务打回 queued。
@@ -157,6 +159,11 @@ class TaskStore:
         if request is not None:
             sets += ", request=?"
             args.append(json.dumps(request, ensure_ascii=False))
+        if pipeline_version is not None and pipeline_version != t["pipeline_version"]:
+            if self.find(t["asset_uid"], pipeline_version) is not None:
+                return False  # 当前版本已有该素材的任务，交给那个任务
+            sets += ", pipeline_version=?"
+            args.append(pipeline_version)
         with closing(connect(self.db_path)) as c:
             cur = c.execute(f"UPDATE tasks SET {sets} WHERE task_id=? AND status IN ({marks})",
                             (*args, task_id, *from_statuses))
