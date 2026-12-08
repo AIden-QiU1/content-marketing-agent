@@ -12,7 +12,7 @@ from .service import BrandvaultService, Settings
 
 def build_spec() -> dict:
     with tempfile.TemporaryDirectory() as d:
-        svc = BrandvaultService(Settings(db_path=f"{d}/x.db", object_root=d), recover=False)
+        svc = BrandvaultService(Settings(db_path=f"{d}/x.db", object_root=d, auth_disabled=True), recover=False)
         try:
             return create_app(svc).openapi()
         finally:

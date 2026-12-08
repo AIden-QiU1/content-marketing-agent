@@ -22,8 +22,9 @@ Claude 在本仓库做 AI 侧开发。规则与账号事实在姊妹仓 `content
 1. 测试全绿，并且新增 / 修复的行为有对应测试。
 2. 契约一致：动了 `brandvault_api/schemas.py` 或路由，就重新导出 `docs/openapi.json`，并在 `docs/api-contract.md` 记录差异。
 3. 对外承诺的行为（异步、时间单位、授权过滤）要有一次真实进程冒烟，不只靠单测。
-4. 证据回填 `docs/strategy-2026.md` §7：日期、迭代、结果、证据。没有证据就写「未验证」。
-5. 提交到功能分支 `claude/<迭代>-<主题>`，提交信息写清做了什么、怎么验证的。
+4. 交给别人联调或部署之前，请一个独立代理只看代码做审查（不告诉它你的结论），阻断项修完再交付。I1 的教训：41 项测试全绿时，审查仍找到 1 个阻断缺陷。
+5. 证据回填 `docs/strategy-2026.md` §7：日期、迭代、结果、证据。没有证据就写「未验证」。
+6. 提交到功能分支 `claude/<迭代>-<主题>`，提交信息写清做了什么、怎么验证的。
 
 ## 什么能自己做，什么要先问
 
@@ -37,5 +38,6 @@ Claude 在本仓库做 AI 侧开发。规则与账号事实在姊妹仓 `content
 pip install -r requirements-api.txt
 python -m unittest discover -s tests -v
 python -m brandvault_api.export_openapi docs/openapi.json
-BRANDVAULT_DB=var/bv.db BRANDVAULT_OBJECT_ROOT=var/objects uvicorn brandvault_api.app:app --port 8080
+BRANDVAULT_DB=var/bv.db BRANDVAULT_OBJECT_ROOT=var/objects BRANDVAULT_AUTH_DISABLED=1 \
+  uvicorn brandvault_api.app:app --port 8080 --workers 1   # 本地调试；联调与生产必须配 BRANDVAULT_API_TOKEN
 ```

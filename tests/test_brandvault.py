@@ -117,6 +117,17 @@ class TestCompliance(unittest.TestCase):
         self.assertLess(compliance_score(blocker), 1.0)
 
 
+class _FixedProber:
+    name = "fixed-prober"
+
+    def __init__(self, duration):
+        self.duration = duration
+
+    def probe(self, path):
+        return {"asset_type": "video", "mime": "video/mp4", "duration_sec": self.duration,
+                "width": 1080, "height": 1920}
+
+
 class TestPipeline(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -163,12 +174,37 @@ class TestPipeline(unittest.TestCase):
             self.assertLess(c.start_ts, c.end_ts)
             self.assertTrue(c.vector)
 
-    def test_second_run_is_fully_cached(self):
+    def test_second_run_caches_all_cacheable_stages(self):
         asset = self._asset(self.video, AssetType.VIDEO, duration=12.0)
         self.pipe.run(asset, self.brand)
         again = self._asset(self.video, AssetType.VIDEO, duration=12.0)
         results = self.pipe.run(again, self.brand)
-        self.assertTrue(all(r.cached for r in results), [r.to_dict() for r in results])
+        status = {r.stage: r.cached for r in results}
+        # compliance 依赖当天日期与授权、index 负责落库置 ready：设计上每次都执行
+        self.assertEqual(status, {"probe": True, "chunk": True, "transcribe": True, "tag": True,
+                                  "embed": True, "compliance": False, "index": False})
+
+    def test_rerun_with_fresh_asset_object_restores_all_outputs(self):
+        # 回归（2026-12-08 审查发现）：重试 / 重启恢复时调用方会传入新的 Asset 对象；
+        # 缓存命中的阶段若不回填，资产会丢时长、AI 标签、合规结果，且永远停在 parsing。
+        first = self._asset(self.video, AssetType.VIDEO, duration=None)
+        self.pipe._prober = _FixedProber(12.0)  # noqa: SLF001
+        self.pipe.run(first, self.brand)
+        ref = self.store.get_asset(first.asset_uid)
+
+        fresh = self._asset(self.video, AssetType.VIDEO, duration=None)
+        fresh.status = "parsing"
+        self.store.upsert_asset(fresh)  # 与 API 执行器一致：先落一条 parsing 记录再跑管道
+        self.pipe.run(fresh, self.brand)
+        got = self.store.get_asset(fresh.asset_uid)
+        self.assertEqual(got.status, "ready")
+        self.assertEqual(got.duration_sec, 12.0)
+        self.assertEqual(got.tags_ai, ref.tags_ai)
+        self.assertTrue(got.tags_ai)
+        self.assertIn("compliance", got.meta)
+        chunks = self.store.chunks(asset_uid=fresh.asset_uid)
+        self.assertEqual(len(chunks), 3)
+        self.assertTrue(all(c.tags and c.vector for c in chunks))
 
     def test_changing_embedder_only_reruns_downstream(self):
         asset = self._asset(self.video, AssetType.VIDEO, duration=12.0)

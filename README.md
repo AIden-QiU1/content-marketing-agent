@@ -58,8 +58,8 @@ MVP 提供可运行的降级实现，生产替换点见设计文档第 3 节。
 ```bash
 pip install -r requirements-api.txt
 BRANDVAULT_DB=var/brandvault.db BRANDVAULT_OBJECT_ROOT=var/objects BRANDVAULT_API_TOKEN=<内部token> \
-  uvicorn brandvault_api.app:app --host 0.0.0.0 --port 8080
-python -m unittest discover -s tests -v          # 核心 21 + API 20，未装 fastapi 时 API 测试自动跳过
+  uvicorn brandvault_api.app:app --host 0.0.0.0 --port 8080 --workers 1   # 只支持单进程；不配 token 会拒绝启动
+python -m unittest discover -s tests -v          # 核心 22 + API 33，未装 fastapi 时 API 测试自动跳过
 python -m brandvault_api.export_openapi docs/openapi.json
 ```
 

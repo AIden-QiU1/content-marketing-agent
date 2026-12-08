@@ -57,6 +57,8 @@ class Stage:
     run: Callable[[PipelineContext], dict[str, Any]]
     optional: bool = False
     adapters: tuple[str, ...] = ()  # 本阶段真正依赖的适配器名，换其他适配器不应使本阶段失效
+    # False = 每次都执行：产物依赖外部可变状态（当天日期、授权）或负责落库/置 ready 的阶段
+    cacheable: bool = True
 
 
 @dataclasses.dataclass
@@ -116,10 +118,23 @@ class IngestPipeline:
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     def _hydrate(self, ctx: PipelineContext, stage_name: str) -> None:
-        """把缓存里的 JSON 还原成内存对象。"""
+        """把阶段产物（新算的或缓存的）还原到内存对象上。
+
+        缓存命中时阶段函数不执行，所以每个会改资产 / 片段的阶段都必须在这里能被重放，
+        否则用一个新的 Asset 对象重跑（重试、进程重启恢复）会丢时长、标签、文本。
+        """
         payload = ctx.data.get(stage_name) or {}
-        if stage_name == "chunk":
+        if stage_name == "probe":
+            _apply_probe(ctx.asset, payload)
+        elif stage_name == "chunk":
             ctx.data["chunks"] = [Chunk.from_dict(c) for c in payload.get("chunks", [])]
+        elif stage_name == "transcribe":
+            _apply_segments(ctx.chunks, payload.get("segments") or [])
+        elif stage_name == "tag":
+            tags = list(payload.get("tags") or [])
+            ctx.asset.tags_ai = tags
+            for c in ctx.chunks:
+                c.tags = list(tags)
         elif stage_name == "embed":
             vectors = payload.get("vectors", {})
             for c in ctx.chunks:
@@ -167,7 +182,7 @@ class IngestPipeline:
         for stage in self.stages:
             fp = self._fingerprint(ctx, stage)
             key = stage_cache_key(ctx.asset.asset_uid, stage.name, stage.version, fp)
-            cached = self.store.get_stage_cache(key)
+            cached = self.store.get_stage_cache(key) if stage.cacheable else None
             if cached is not None:
                 ctx.data[stage.name] = cached
                 self._hydrate(ctx, stage.name)
@@ -192,7 +207,8 @@ class IngestPipeline:
             dt = time.perf_counter() - t0
             ctx.data[stage.name] = output
             self._hydrate(ctx, stage.name)
-            self.store.set_stage_cache(key, ctx.asset.asset_uid, stage.name, output)
+            if stage.cacheable:
+                self.store.set_stage_cache(key, ctx.asset.asset_uid, stage.name, output)
             results.append(StageResult(stage.name, StageStatus.DONE, False, output, "", dt))
         return results
 
@@ -202,19 +218,38 @@ class IngestPipeline:
 # --------------------------------------------------------------------------
 
 
-def _stage_probe(ctx: PipelineContext) -> dict[str, Any]:
-    info = ctx.prober.probe(ctx.asset.path)
-    ctx.asset.asset_type = AssetType(info.get("asset_type") or ctx.asset.asset_type.value)
+def _apply_probe(asset: Asset, info: dict[str, Any]) -> None:
+    if info.get("asset_type"):
+        asset.asset_type = AssetType(info["asset_type"])
     # 探测失败/降级时不要用 None 覆盖调用方已提供的元数据（否则会丢时长、丢时间坐标）
     if info.get("mime"):
-        ctx.asset.mime = info["mime"]
+        asset.mime = info["mime"]
     if info.get("duration_sec") is not None:
-        ctx.asset.duration_sec = info["duration_sec"]
+        asset.duration_sec = info["duration_sec"]
     if info.get("width") is not None:
-        ctx.asset.width = info["width"]
+        asset.width = info["width"]
     if info.get("height") is not None:
-        ctx.asset.height = info["height"]
-    return info
+        asset.height = info["height"]
+
+
+def _apply_segments(chunks: list[Chunk], segments: list[dict[str, Any]]) -> None:
+    for c in chunks:
+        if c.start_ts is None or c.end_ts is None:
+            continue
+        texts = [
+            s.get("text", "")
+            for s in segments
+            if s.get("end", 0) > c.start_ts and s.get("start", 0) < c.end_ts
+        ]
+        if texts:
+            c.text = " ".join(t.strip() for t in texts if t.strip())
+
+
+def _stage_probe(ctx: PipelineContext) -> dict[str, Any]:
+    info = ctx.prober.probe(ctx.asset.path)
+    info = dict(info)
+    info["asset_type"] = info.get("asset_type") or ctx.asset.asset_type.value
+    return info  # 由 _hydrate 统一写回资产
 
 
 def _stage_chunk(ctx: PipelineContext) -> dict[str, Any]:
@@ -252,26 +287,13 @@ def _stage_transcribe(ctx: PipelineContext) -> dict[str, Any]:
     if a.asset_type not in (AssetType.VIDEO, AssetType.AUDIO):
         return {"segments": [], "skipped": True}
     segments = ctx.transcriber.transcribe(a.path)
-    for c in ctx.chunks:
-        if c.start_ts is None or c.end_ts is None:
-            continue
-        texts = [
-            s.get("text", "")
-            for s in segments
-            if s.get("end", 0) > c.start_ts and s.get("start", 0) < c.end_ts
-        ]
-        if texts:
-            c.text = " ".join(t.strip() for t in texts if t.strip())
-    return {"segments": segments, "skipped": not segments}
+    return {"segments": segments, "skipped": not segments}  # 由 _hydrate 写回片段文本
 
 
 def _stage_tag(ctx: PipelineContext) -> dict[str, Any]:
     joined = " ".join(c.text for c in ctx.chunks if c.text)
     tags = ctx.tagger.tag(ctx.asset.path, joined, ctx.asset.tags_manual)
-    ctx.asset.tags_ai = tags
-    for c in ctx.chunks:
-        c.tags = list(tags)
-    return {"tags": tags}
+    return {"tags": list(tags)}  # 由 _hydrate 写回资产与片段
 
 
 def _stage_embed(ctx: PipelineContext) -> dict[str, Any]:
@@ -324,8 +346,8 @@ def build_default_stages() -> list[Stage]:
         Stage("transcribe", "1", _stage_transcribe, optional=True, adapters=("asr",)),
         Stage("tag", "1", _stage_tag, adapters=("tagger",)),
         Stage("embed", "1", _stage_embed, adapters=("embedder",)),
-        Stage("compliance", "1", _stage_compliance),
-        Stage("index", "1", _stage_index),
+        Stage("compliance", "1", _stage_compliance, cacheable=False),  # 依赖当天日期与授权
+        Stage("index", "1", _stage_index, cacheable=False),  # 负责落库并置 ready
     ]
 
 

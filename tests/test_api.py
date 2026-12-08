@@ -72,7 +72,7 @@ class ApiTestBase(unittest.TestCase):
         self.objects = os.path.join(self.tmp, "objects")
         os.makedirs(self.objects)
         self.settings = Settings(db_path=os.path.join(self.tmp, "bv.db"), object_root=self.objects,
-                                 api_token=self.token)
+                                 api_token=self.token, auth_disabled=self.token is None)
         self.svc = self.make_service()
         self.client = TestClient(create_app(self.svc))
         self.headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
@@ -202,6 +202,9 @@ class TestIngest(ApiTestBase):
     def test_missing_object_and_traversal_rejected(self):
         r = self.post("/ai/assets/ingest", {"brand_id": "b1", "object_key": "b1/none.png", "sha256": sha(b"x")})
         self.assertEqual((r.status_code, r.json()["error_code"]), (422, "E5004"))
+        # root 外放一个真实存在的文件：只有越界检查生效才会被拒
+        with open(os.path.join(self.tmp, "escape.png"), "wb") as fh:
+            fh.write(b"x")
         r = self.post("/ai/assets/ingest", {"brand_id": "b1", "object_key": "../escape.png", "sha256": sha(b"x")})
         self.assertEqual((r.status_code, r.json()["error_code"]), (422, "E5004"))
 
@@ -282,6 +285,11 @@ class TestAuth(ApiTestBase):
         self.assertEqual(r.status_code, 401)
         self.assertEqual(self.post("/ai/brands", {"brand_id": "b1", "name": "x"}).status_code, 200)
 
+    def test_non_ascii_token_is_401_not_500(self):
+        # 审查 #5：hmac.compare_digest 对非 ASCII str 抛 TypeError
+        r = self.client.get("/ai/tasks/x", headers={"Authorization": "Bearer é".encode("latin-1")})
+        self.assertEqual((r.status_code, r.json()["error_code"]), (401, "E5008"))
+
 
 class TestAsyncExecution(ApiTestBase):
     def make_service(self, **kw):
@@ -328,6 +336,195 @@ class _Noop:
 
     def shutdown(self, wait=True):
         pass
+
+
+class TestReviewRegressions(ApiTestBase):
+    """2026-12-08 独立审查发现的问题，每条一个回归用例。"""
+
+    def setUp(self):
+        super().setUp()
+        self.make_brand()
+
+    def test_retry_after_mid_pipeline_failure_keeps_metadata(self):
+        # #1：embed 首次失败 → 重试时 probe/chunk 命中缓存，素材不能丢时长和标签
+        flaky = _FlakyEmbedder()
+        self.svc.shutdown()
+        self.svc = BrandvaultService(self.settings, adapters=Adapters(prober=FakeProber, embedder=flaky),
+                                     executor_factory=InlineExecutor)
+        self.client = TestClient(create_app(self.svc))
+        first = self.ingest("b1/重试_通勤.mp4", b"retry-video", tags_manual=["通勤"]).json()
+        t = self.get(f"/ai/tasks/{first['task_id']}").json()
+        self.assertEqual((t["status"], t["error_code"], t["retryable"]), ("failed", "E5007", True))
+        self.assertNotIn("/", t["error_message"], "失败原因不应带服务器路径")
+        again = self.ingest("b1/重试_通勤.mp4", b"retry-video", tags_manual=["通勤"]).json()
+        self.assertEqual(again["task_id"], first["task_id"])
+        self.assertEqual(self.get(f"/ai/tasks/{first['task_id']}").json()["status"], "done")
+        a = self.get(f"/ai/assets/{first['asset_uid']}").json()
+        self.assertEqual((a["status"], a["duration_sec"]), ("ready", 12.0))
+        self.assertIn("通勤", a["tags_ai"])
+        self.assertTrue(all(c["tags"] for c in a["chunks"]))
+        hits = self.post("/ai/search", {"query": "通勤", "brand_id": "b1"}).json()["hits"]
+        self.assertTrue(hits and hits[0]["bm25_rank"] is not None)
+
+    def test_recover_after_crash_between_index_and_done(self):
+        # #1：index 跑完、没写 done 时进程被杀 → 重启后素材必须是 ready 且元数据完整
+        acc = self.ingest("b1/崩溃_通勤.mp4", b"crash-video", tags_manual=["通勤"]).json()
+        self.svc.tasks.update(acc["task_id"], status="indexing")
+        self.svc.shutdown()
+        self.svc = self.make_service()  # recover=True
+        self.client = TestClient(create_app(self.svc))
+        self.assertEqual(self.get(f"/ai/tasks/{acc['task_id']}").json()["status"], "done")
+        a = self.get(f"/ai/assets/{acc['asset_uid']}").json()
+        self.assertEqual((a["status"], a["duration_sec"]), ("ready", 12.0))
+        self.assertTrue(a["tags_ai"] and a["compliance"] is not None)
+
+    def test_cross_brand_rejected_while_first_task_queued(self):
+        # #2：A 的任务还在排队（素材行未写），B 提交同一文件也必须 409
+        self.make_brand("b2")
+        self.svc.shutdown()
+        self.svc = BrandvaultService(self.settings, adapters=Adapters(prober=FakeProber),
+                                     executor_factory=lambda run: _Noop(), recover=False)
+        self.client = TestClient(create_app(self.svc))
+        self.assertEqual(self.ingest("b1/q.png", b"queued-shared").json()["status"], "queued")
+        r = self.ingest("b2/q.png", b"queued-shared", brand_id="b2")
+        self.assertEqual((r.status_code, r.json()["error_code"]), (409, "E5003"))
+
+    def test_resubmit_after_failure_uses_new_request(self):
+        # #3：首次 object_key 指向坏文件失败；换 key 重提交必须用新 key
+        digest = sha(b"good-bytes")
+        self.put_object("b1/partial.png", b"good-by")  # 上传不完整
+        r1 = self.post("/ai/assets/ingest", {"brand_id": "b1", "object_key": "b1/partial.png", "sha256": digest})
+        self.assertEqual(self.get(f"/ai/tasks/{r1.json()['task_id']}").json()["status"], "failed")
+        self.put_object("b1/full.png", b"good-bytes")
+        r2 = self.post("/ai/assets/ingest", {"brand_id": "b1", "object_key": "b1/full.png", "sha256": digest,
+                                             "license": {"license_id": "L2"}})
+        self.assertEqual(r2.json()["task_id"], r1.json()["task_id"])
+        self.assertEqual(self.get(f"/ai/tasks/{r1.json()['task_id']}").json()["status"], "done")
+        self.assertEqual(self.get(f"/ai/assets/{r2.json()['asset_uid']}").json()["license"]["license_id"], "L2")
+
+    def test_unexpected_errors_return_error_body(self):
+        # #5：非 ASCII 令牌不能 500；未处理异常返回 ErrorBody
+        self.svc.search = _boom  # type: ignore[method-assign]
+        client = TestClient(create_app(self.svc), raise_server_exceptions=False)
+        r = client.post("/ai/search", json={"query": "x"})
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(r.json(), {"error_code": "E5007", "message": "内部错误，请稍后重试", "retryable": True})
+
+    def test_executor_unavailable_gives_503_and_retryable_failure(self):
+        # #4：执行器挂了不能留下没人管的 queued 任务
+        self.svc.executor.shutdown()
+        self.svc.executor = _Broken()
+        r = self.ingest("b1/broken.png", b"broken")
+        self.assertEqual((r.status_code, r.json()["error_code"]), (503, "E5006"))
+        self.svc.executor = InlineExecutor(self.svc.run_ingest_task)
+        again = self.ingest("b1/broken.png", b"broken").json()
+        self.assertEqual(again["status"], "done")
+
+    def test_compliance_check_does_not_leak_other_brand_asset(self):
+        self.make_brand("b2")
+        uid = self.ingest("b1/own.png", b"own").json()["asset_uid"]
+        r = self.post("/ai/compliance/check", {"brand_id": "b2", "asset_uid": uid})
+        self.assertEqual((r.status_code, r.json()["error_code"]), (404, "E5002"))
+
+    def test_openapi_has_bearer_and_no_unused_422(self):
+        spec = self.client.get("/openapi.json").json()
+        self.assertIn("HTTPBearer", spec["components"]["securitySchemes"])
+        self.assertNotIn("HTTPValidationError", spec["components"]["schemas"])
+        self.assertNotIn("422", spec["paths"]["/ai/search"]["post"]["responses"])
+
+
+@unittest.skipUnless(HAVE_API, "需要 fastapi")
+class TestStartupGuards(unittest.TestCase):
+    def test_missing_token_refuses_to_start(self):
+        # #7：没配 token 又没显式关闭鉴权 → 拒绝启动
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                create_app(settings=Settings(db_path=f"{d}/x.db", object_root=d))
+
+    def test_second_process_refused(self):
+        # #8：单进程锁
+        from brandvault_api.service import ProcessLock
+
+        with tempfile.TemporaryDirectory() as d:
+            a, b = ProcessLock(f"{d}/x.db"), ProcessLock(f"{d}/x.db")
+            a.acquire()
+            try:
+                if os.name != "nt":  # flock 在同一进程的不同 fd 之间也互斥
+                    with self.assertRaises(RuntimeError):
+                        b.acquire()
+            finally:
+                a.release()
+            b.acquire()
+            b.release()
+
+
+@unittest.skipUnless(HAVE_API, "需要 fastapi")
+class TestExecutorRerun(unittest.TestCase):
+    def test_submit_while_running_runs_again(self):
+        # #4：任务在执行中被再次提交 → 跑完后再跑一次，而不是被丢弃
+        gate, calls = threading.Event(), []
+
+        def runner(tid):
+            calls.append(tid)
+            if len(calls) == 1:
+                gate.wait(5)
+
+        ex = ThreadPoolTaskExecutor(runner, 2)
+        try:
+            ex.submit("t1")
+            time.sleep(0.05)
+            ex.submit("t1")
+            gate.set()
+            deadline = time.time() + 3
+            while len(calls) < 2 and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(calls, ["t1", "t1"])
+        finally:
+            ex.shutdown()
+
+
+@unittest.skipUnless(HAVE_API, "需要 fastapi")
+class TestDeadPool(ApiTestBase):
+    def make_service(self, **kw):
+        return BrandvaultService(self.settings, adapters=Adapters(prober=FakeProber),
+                                 executor_factory=lambda run: ThreadPoolTaskExecutor(run, 1))
+
+    def test_every_submit_on_dead_pool_is_503(self):
+        # 修复回归：第一次提交失败后 task_id 曾残留在 inflight，第二次提交静默返回 queued
+        self.make_brand()
+        self.svc.executor.shutdown()
+        for _ in range(2):
+            r = self.ingest("b1/dead.png", b"dead")
+            self.assertEqual((r.status_code, r.json()["error_code"]), (503, "E5006"))
+
+
+class _FlakyEmbedder:
+    name = "flaky"
+    dim = 64
+
+    def __init__(self):
+        from brandvault import HashEmbedder
+
+        self.inner = HashEmbedder(dim=64, name="flaky")
+        self.fail_next = True
+
+    def embed_text(self, text):
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("model timeout at /srv/secret/path")
+        return self.inner.embed_text(text)
+
+
+class _Broken:
+    def submit(self, task_id):
+        raise RuntimeError("executor down")
+
+    def shutdown(self, wait=True):
+        pass
+
+
+def _boom(*_a, **_k):
+    raise ValueError("boom")
 
 
 if __name__ == "__main__":

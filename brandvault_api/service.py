@@ -48,6 +48,8 @@ from .tasks import STAGE_TO_STATUS, Executor, TaskStore, ThreadPoolTaskExecutor,
 
 log = logging.getLogger("brandvault_api.service")
 
+_NON_TERMINAL = ("queued", *STAGE_TO_STATUS.values())
+
 _EXT_TYPE = {
     ".jpg": "image", ".jpeg": "image", ".png": "image", ".webp": "image", ".gif": "image",
     ".mp4": "video", ".mov": "video", ".mkv": "video", ".webm": "video",
@@ -75,6 +77,7 @@ class Settings:
     db_path: str = "var/brandvault.db"
     object_root: str = "var/objects"
     api_token: str | None = None
+    auth_disabled: bool = False  # 未配置 token 时必须显式打开，防止联调环境漏配后静默不鉴权
     workers: int = 2
 
     @classmethod
@@ -83,6 +86,7 @@ class Settings:
             db_path=os.environ.get("BRANDVAULT_DB", cls.db_path),
             object_root=os.environ.get("BRANDVAULT_OBJECT_ROOT", cls.object_root),
             api_token=os.environ.get("BRANDVAULT_API_TOKEN") or None,
+            auth_disabled=os.environ.get("BRANDVAULT_AUTH_DISABLED") == "1",
             workers=int(os.environ.get("BRANDVAULT_WORKERS", cls.workers)),
         )
 
@@ -91,6 +95,40 @@ def pipeline_version(stages: list[Stage]) -> str:
     """管道版本 = 各阶段名与版本的摘要。阶段升级 → 新版本 → 允许同一素材重新建任务。"""
     sig = "|".join(f"{s.name}:{s.version}" for s in stages)
     return "pv_" + hashlib.sha256(sig.encode()).hexdigest()[:12]
+
+
+class ProcessLock:
+    """单进程守卫：任务恢复与检索索引代数都在进程内，多进程共享一个库会重复执行任务。
+
+    workers 只能是 1；横向扩展前先按 ADR-001 换执行器。
+    """
+
+    def __init__(self, db_path: str) -> None:
+        self.path = os.path.abspath(db_path) + ".lock"
+        self._fh = None
+
+    def acquire(self) -> None:
+        fh = open(self.path, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            fh.close()
+            raise RuntimeError(
+                f"另一个 brandvault_api 进程正在使用 {self.path}；本服务只支持单进程（uvicorn --workers 1）"
+            ) from exc
+        self._fh = fh
+
+    def release(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
 
 
 class _IndexCache:
@@ -151,9 +189,19 @@ class BrandvaultService:
         ids = self.tasks.unfinished()
         for tid in ids:
             log.info("recovering task %s", tid)
-            self.tasks.requeue(tid)
-            self.executor.submit(tid)
+            self.tasks.requeue(tid, from_statuses=_NON_TERMINAL)
+            self._dispatch(tid)
         return ids
+
+    def _dispatch(self, task_id: str) -> None:
+        """交给执行器。执行器不可用时把任务落成可重试的失败，而不是留在 queued 里没人管。"""
+        try:
+            self.executor.submit(task_id)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("dispatch %s failed", task_id)
+            self.tasks.update(task_id, status="failed", error_code="E5006",
+                              error_message="执行队列不可用", retryable=True)
+            raise errors.unavailable("执行队列不可用，请稍后重试") from exc
 
     def shutdown(self) -> None:
         self.executor.shutdown(wait=True)
@@ -183,9 +231,14 @@ class BrandvaultService:
 
         task = self.tasks.find(asset_uid, self.pipeline_version)
         if task is not None:
+            if task["brand_id"] != req.brand_id:
+                # 任务还在排队、素材行尚未写入时，上面的素材归属检查拦不住
+                raise errors.conflict("同一文件已归属其他品牌，当前不支持跨品牌复用同一素材")
             if task["status"] == "failed":
-                self.tasks.requeue(task["task_id"])
-                self.executor.submit(task["task_id"])
+                if self.tasks.requeue(task["task_id"], request=req.model_dump(mode="json")):
+                    self._dispatch(task["task_id"])
+            elif task["status"] != "done":
+                self._dispatch(task["task_id"])  # 幂等：保证非终态任务一定在执行器里
             task = self.tasks.get(task["task_id"])
             return schemas.IngestAccepted(
                 task_id=task["task_id"], asset_uid=asset_uid, deduplicated=True, status=task["status"]
@@ -200,7 +253,7 @@ class BrandvaultService:
             return schemas.IngestAccepted(
                 task_id=task["task_id"], asset_uid=asset_uid, deduplicated=True, status=task["status"]
             )
-        self.executor.submit(task["task_id"])
+        self._dispatch(task["task_id"])
         task = self.tasks.get(task["task_id"])
         return schemas.IngestAccepted(
             task_id=task["task_id"], asset_uid=asset_uid,
@@ -225,8 +278,8 @@ class BrandvaultService:
     def run_ingest_task(self, task_id: str) -> None:
         """执行器入口。所有异常都落到任务表，不向外抛。"""
         t = self.tasks.get(task_id)
-        if t is None or t["status"] in ("done",):
-            return
+        if t is None or t["status"] in ("done", "failed"):
+            return  # 终态不重跑；重试必须经 requeue 改回 queued
         req = t["request"]
         stages = t["stages"]
         attempts = int(t.get("attempts") or 0) + 1
@@ -238,8 +291,9 @@ class BrandvaultService:
                 return self._fail(task_id, stages, errors.TASK_OBJECT_MISMATCH, e.message, False)
             actual = sha256_file(path)
             if actual != req["sha256"]:
+                log.warning("task %s sha256 mismatch: claimed=%s actual=%s", task_id, req["sha256"], actual)
                 return self._fail(task_id, stages, errors.TASK_OBJECT_MISMATCH,
-                                  f"对象内容哈希与提交不一致（提交 {req['sha256'][:12]}…，实际 {actual[:12]}…）", False)
+                                  "对象内容哈希与提交的 sha256 不一致，请重新上传后重试", False)
 
             ext_type = _EXT_TYPE.get(os.path.splitext(path)[1].lower(), "other")
             lic = req.get("license")
@@ -278,13 +332,15 @@ class BrandvaultService:
             failed = [r for r in results if r.status.value == "failed"
                       and not next(x for x in self._stages if x.name == r.stage).optional]
             if failed:
+                log.warning("task %s stage %s failed: %s", task_id, failed[0].stage, failed[0].error)
+                kind = failed[0].error.split(":", 1)[0]  # 只对外给异常类型，细节进日志（可能含服务器路径）
                 return self._fail(task_id, stages, errors.TASK_PIPELINE_FAILED,
-                                  f"阶段 {failed[0].stage} 失败：{failed[0].error}", True)
+                                  f"阶段 {failed[0].stage} 失败（{kind}）", True)
             self.tasks.update(task_id, status="done", stages=stages)
             self._index.bump()
         except Exception as exc:  # noqa: BLE001
             log.exception("ingest task %s failed", task_id)
-            self._fail(task_id, stages, errors.TASK_PIPELINE_FAILED, f"{type(exc).__name__}: {exc}", True)
+            self._fail(task_id, stages, errors.TASK_PIPELINE_FAILED, f"内部错误（{type(exc).__name__}）", True)
 
     def _tracked(self, task_id: str, stage: Stage, stages: list[dict]) -> Stage:
         """包一层阶段函数：开始时把任务态推进到对应阶段。缓存命中的阶段不会调用 run。"""
@@ -339,8 +395,8 @@ class BrandvaultService:
             if brand is None:
                 raise errors.not_found(f"品牌不存在：{req.brand_id}")
             asset = s.get_asset(req.asset_uid) if req.asset_uid else None
-        if req.asset_uid and asset is None:
-            raise errors.not_found(f"素材不存在：{req.asset_uid}")
+        if req.asset_uid and (asset is None or asset.brand_id != req.brand_id):
+            raise errors.not_found(f"素材不存在：{req.asset_uid}")  # 跨品牌按不存在处理，不泄露归属
         violations = []
         if req.text:
             violations += check_banned_words(req.text, brand)

@@ -131,12 +131,28 @@ class TaskStore:
             c.execute(f"UPDATE tasks SET {cols} WHERE task_id=?", (*fields.values(), task_id))
             c.commit()
 
-    def requeue(self, task_id: str) -> None:
+    def requeue(self, task_id: str, request: dict | None = None,
+                from_statuses: tuple[str, ...] = ("failed",)) -> bool:
+        """条件重置为 queued。只有当前状态在 from_statuses 里才生效，返回是否生效。
+
+        条件更新防止两个并发重试各自重置一次、或把正在运行的任务打回 queued。
+        request 非空时用新请求覆盖（重提交可能换了 object_key / 授权 / 标签）。
+        """
         t = self.get(task_id)
         if t is None:
-            return
+            return False
         stages = [{**s, "status": "pending", "started_at": None, "finished_at": None} for s in t["stages"]]
-        self.update(task_id, status="queued", stages=stages, error_code=None, error_message=None, retryable=None)
+        marks = ",".join("?" for _ in from_statuses)
+        sets = "status='queued', stages=?, error_code=NULL, error_message=NULL, retryable=NULL, updated_at=?"
+        args: list[Any] = [json.dumps(stages), now_iso()]
+        if request is not None:
+            sets += ", request=?"
+            args.append(json.dumps(request, ensure_ascii=False))
+        with closing(connect(self.db_path)) as c:
+            cur = c.execute(f"UPDATE tasks SET {sets} WHERE task_id=? AND status IN ({marks})",
+                            (*args, task_id, *from_statuses))
+            c.commit()
+            return cur.rowcount == 1
 
 
 # ---------------------------------------------------------------- 执行器
@@ -159,29 +175,47 @@ class InlineExecutor:
 
 
 class ThreadPoolTaskExecutor:
-    """进程内线程池。同一 task_id 正在跑时不重复提交。"""
+    """进程内线程池。
+
+    同一 task_id 正在跑时再次 submit，不并发执行，而是记一个「跑完再跑一次」标记：
+    否则「刚写完 failed、还没退出 inflight」的窗口里用户重试，会把任务永久卡在 queued。
+    runner 对终态任务直接返回，所以多跑一次是无害的。
+    """
 
     def __init__(self, runner: Callable[[str], None], max_workers: int = 2) -> None:
         self.runner = runner
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="bv-ingest")
         self._inflight: set[str] = set()
+        self._rerun: set[str] = set()
         self._lock = threading.Lock()
 
     def submit(self, task_id: str) -> None:
         with self._lock:
             if task_id in self._inflight:
+                self._rerun.add(task_id)
                 return
             self._inflight.add(task_id)
-        self._pool.submit(self._run, task_id)
+        try:
+            self._pool.submit(self._run, task_id)
+        except Exception:
+            with self._lock:  # 没交出去就不能占着 inflight，否则之后的提交只会打重跑标记、任务永远卡住
+                self._inflight.discard(task_id)
+                self._rerun.discard(task_id)
+            raise
 
     def _run(self, task_id: str) -> None:
-        try:
-            self.runner(task_id)
-        except Exception:  # noqa: BLE001 - runner 自己负责落失败状态，这里只兜底记录
-            log.exception("task %s crashed outside runner", task_id)
-        finally:
+        while True:
+            try:
+                self.runner(task_id)
+            except Exception:  # noqa: BLE001 - runner 自己负责落失败状态，这里只兜底记录
+                log.exception("task %s crashed outside runner", task_id)
             with self._lock:
+                if task_id in self._rerun:
+                    self._rerun.discard(task_id)
+                    continue
                 self._inflight.discard(task_id)
+                return
 
     def shutdown(self, wait: bool = True) -> None:
-        self._pool.shutdown(wait=wait)
+        # 未开始的任务直接取消：它们在库里仍是 queued，重启时会被恢复
+        self._pool.shutdown(wait=wait, cancel_futures=True)
