@@ -271,6 +271,19 @@ class TestRetrieval(unittest.TestCase):
         self.assertEqual(self.hs.search("通勤", brand_id="b1"), [])
         self.assertTrue(self.hs.search("通勤", brand_id="b1", require_commercial=False))
 
+    def test_missing_license_excluded_by_default(self):
+        # 回归：LICENSE_MISSING 是 major 而非 blocker，曾被默认可商用检索放行（2026-12-08 修复）
+        path = os.path.join(self.tmp, "无授权素材.png")
+        with open(path, "wb") as fh:
+            fh.write(b"e" * 128)
+        sha = sha256_file(path)
+        asset = Asset(asset_uid=asset_uid_from_sha256(sha), brand_id="b1", path=path,
+                      asset_type=AssetType.IMAGE, sha256=sha, license=None, tags_manual=["通勤"])
+        self.store.upsert_asset(asset)
+        self.pipe.run(asset, self.brand)
+        self.assertEqual(self.hs.search("通勤", brand_id="b1"), [])
+        self.assertTrue(self.hs.search("通勤", brand_id="b1", require_commercial=False))
+
 
 if __name__ == "__main__":
     unittest.main()

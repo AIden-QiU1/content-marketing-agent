@@ -99,7 +99,10 @@ class HybridSearch:
                 violations = check_license(asset.license, day, channel)
                 if any(v.severity == "blocker" for v in violations):
                     continue
-                if require_commercial and any(v.code == "LICENSE_NOT_COMMERCIAL" for v in violations):
+                # 可商用检索时，「没有授权记录」与「非商用授权」同样不能进候选集（契约 §3.2）
+                if require_commercial and any(
+                    v.code in ("LICENSE_NOT_COMMERCIAL", "LICENSE_MISSING") for v in violations
+                ):
                     continue
             out[c.chunk_id] = c
         return out
