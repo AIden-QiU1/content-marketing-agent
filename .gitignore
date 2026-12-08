@@ -32,3 +32,6 @@ out/
 Thumbs.db
 *.log
 logs/
+
+# 本地运行态（SQLite 库、模拟对象存储）
+var/

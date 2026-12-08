@@ -18,6 +18,10 @@
 | [`docs/asset-library-design.md`](./docs/asset-library-design.md) | 素材库设计与决策依据（6 个关键决策、生产替换点、迭代清单） |
 | [`docs/api-contract.md`](./docs/api-contract.md) | **AI 侧 HTTP 接口契约草案** —— 12/12 联调与 12/9 OpenAPI 冻结的唯一依据；含 6 个端点、字段级 schema、状态机映射、**当前代码缺口** |
 | [`docs/architecture-aliyun.md`](./docs/architecture-aliyun.md) | 阿里云全栈部署体系（七层 + 容量成本 + 演进路线 + 接入层决策 + **隔离边界与沙箱决策**） |
+| [`docs/strategy-2026.md`](./docs/strategy-2026.md) | **2026 定位、目标与分迭代开发计划**（I1–I5 + V1，含验收标准与进度表） |
+| [`docs/research/`](./docs/research/) | 竞品机制拆解、技术框架与合规调研（2026-12-08，带一手来源与证据分档） |
+| [`docs/decisions/`](./docs/decisions/) | 架构决策记录（ADR-001 长任务执行器） |
+| [`docs/openapi.json`](./docs/openapi.json) | 由代码导出的 OpenAPI，`python -m brandvault_api.export_openapi` 重新生成 |
 
 ## 已落地：品牌素材库 MVP（`brandvault/`）
 
@@ -49,6 +53,18 @@ python -m brandvault.cli inspect --db vault.db
 重模型（多模态 embedding / 场景检测 / ASR / VLM 打标 / 向量库）全部走适配器协议，
 MVP 提供可运行的降级实现，生产替换点见设计文档第 3 节。
 
+## 已落地：AI 侧 HTTP 服务（`brandvault_api/`，I1 · 2026-12-08）
+
+```bash
+pip install -r requirements-api.txt
+BRANDVAULT_DB=var/brandvault.db BRANDVAULT_OBJECT_ROOT=var/objects BRANDVAULT_API_TOKEN=<内部token> \
+  uvicorn brandvault_api.app:app --host 0.0.0.0 --port 8080
+python -m unittest discover -s tests -v          # 核心 21 + API 20，未装 fastapi 时 API 测试自动跳过
+python -m brandvault_api.export_openapi docs/openapi.json
+```
+
+6 个端点按 `docs/api-contract.md` 实现：提交只返回 `task_id`（SQLite 任务表 + 线程池执行器，重启自动恢复未完成任务），统一错误体 `{error_code, message, retryable}`。与契约草案的差异和冻结待确认项见契约 §9。
+
 ## 当前状态与下一步
 
 **已定事实**（不再是待定问题）：
@@ -58,7 +74,7 @@ MVP 提供可运行的降级实现，生产替换点见设计文档第 3 节。
 - **周期**：4 周（W1 12/6–12/12 端到端打通 → W4 2027-01-02 生产可用）。
 - **12/12 联调范围**：最小纵向切片「前端上传 → AI 解析入库 → 检索命中带时间坐标」，不做生成/规划/导出/计费/审核/埋点。
 
-**12/6 的第一优先级不是把 CLI 包一层**，而是补齐异步执行能力 —— 当前 `brandvault/` 只有 Python 库 + CLI，**没有 HTTP 服务、没有 `task_id`、没有任务表、`IngestPipeline.run()` 是同步跑完 7 个阶段**。只包 HTTP 会让 `POST /ai/assets/ingest` 变成同步阻塞 30 秒以上的接口，违反「任务不阻塞连接」原则，并在联调当天把 Web 进程拖死。缺口清单与最小可联调路径见 [`docs/api-contract.md`](./docs/api-contract.md) §7。
+**（12/8 已完成，见上节）12/6 的第一优先级不是把 CLI 包一层**，而是补齐异步执行能力 —— 当前 `brandvault/` 只有 Python 库 + CLI，**没有 HTTP 服务、没有 `task_id`、没有任务表、`IngestPipeline.run()` 是同步跑完 7 个阶段**。只包 HTTP 会让 `POST /ai/assets/ingest` 变成同步阻塞 30 秒以上的接口，违反「任务不阻塞连接」原则，并在联调当天把 Web 进程拖死。缺口清单与最小可联调路径见 [`docs/api-contract.md`](./docs/api-contract.md) §7。
 
 **仍未确定**：agent 在素材库之外还要做哪几件事（选题 / 采集 / 改写 / 排期 / 发布 / 数据回收），以及产出落点（飞书文档 / 多维表格 / 本地文件）。
 
