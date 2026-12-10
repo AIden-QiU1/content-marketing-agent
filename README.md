@@ -6,7 +6,7 @@
 
 | 仓库 | 职责 |
 |---|---|
-| [`content-marketing-harness`](https://github.com/AIden-QiU1/content-marketing-harness) | 指导框架：对接哪个飞书账号、可复用哪些 `.codex` 已连接资源、硬约束与 playbook。**只放事实与规则** |
+| [`content-marketing-harness`](https://github.com/creative-evo/content-marketing-harness) | 指导框架：对接哪个飞书账号、可复用哪些 `.codex` 已连接资源、硬约束与 playbook。**只放事实与规则** |
 | `content-marketing-agent`（本仓库） | Agent 代码与运行态产物：按 harness 的规则去执行具体任务 |
 
 约定：**规则改动先落 harness，代码改动落这里**；本仓库不重复抄写账号对照表与硬约束，直接引用 harness。
